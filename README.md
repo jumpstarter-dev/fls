@@ -218,6 +218,37 @@ Registry credentials can be provided with `-u/--username` and `-p/--password`
 (`FLS_REGISTRY_PASSWORD` env var is supported for the password). Both are
 required for authenticated access.
 
+#### Extract an OCI image's partitions to files
+
+`fls extract` pulls an image's partitions and writes them to a directory instead of a
+device: one decompressed `<partition>.img` per partition, plus `partitions.json`, which
+maps each partition to its file name. That suits consumers that place the images
+themselves, such as a virtual machine whose kernel, disks and firmware are separate files:
+
+```bash
+fls extract oci://quay.io/org/vm-image:latest ./partitions
+cat ./partitions/partitions.json
+# {
+#   "kernel": "kernel.img",
+#   "root": "root.img"
+# }
+```
+
+File names in `partitions.json` are relative to the directory it is in.
+
+Partitions are selected from layer annotations as `fls fastboot` selects them: every layer
+with a partition annotation, limited to `default-partitions` when the manifest lists them,
+with `-t partition:layer-title` to add or override a mapping. Unlike `fastboot`, `extract`
+has no fallback that searches inside layer archives by file name, so an image without
+partition annotations needs a `-t` target for each layer it names by title.
+
+It is all or nothing. Partitions are downloaded into a staging directory inside the output
+directory and moved into place only after every one has been written. A stale
+`partitions.json` is removed first and the new one is written last, so the index only ever
+describes a completed run, and a failed run (`Result: EXTRACT_FAILED`) leaves earlier files
+as they were. Layers are decompressed (gzip, xz) but otherwise written as stored: an Android
+sparse image is not expanded.
+
 ## Command Options
 
 ### `fls from`
