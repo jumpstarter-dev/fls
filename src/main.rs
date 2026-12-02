@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 // Use the library module
 use fls::fls;
@@ -127,6 +128,133 @@ enum Commands {
         #[arg(short = 'p', long, env = "FLS_REGISTRY_PASSWORD")]
         password: Option<String>,
     },
+    /// Extract an OCI image's partitions into a directory, one file per partition
+    ///
+    /// Each layer whose annotation names a partition is downloaded, decompressed and written to
+    /// <OUTPUT_DIR>/<partition>.img; when the manifest lists default partitions, only those are
+    /// extracted. The partition-to-file map is written to <OUTPUT_DIR>/partitions.json, for
+    /// callers that place the files themselves (for example a virtual machine's disk images).
+    Extract {
+        /// OCI image reference (must be prefixed with "oci://")
+        image_ref: String,
+        /// Directory to write the partition files and partitions.json into (created if missing)
+        output_dir: PathBuf,
+        /// Partition and layer title override (e.g., "boot_a:boot_a.simg"), can be used multiple times
+        #[arg(short = 't', long = "target", value_parser = parse_target_mapping)]
+        targets: Vec<(String, String)>,
+        /// Path to CA certificate PEM file for TLS validation
+        #[arg(long)]
+        cacert: Option<PathBuf>,
+        /// Ignore SSL certificate verification
+        #[arg(short = 'k', long = "insecure-tls")]
+        insecure_tls: bool,
+        /// Maximum number of retry attempts for failed downloads (default: 10)
+        #[arg(long, default_value = "10")]
+        max_retries: usize,
+        /// Delay in seconds between retry attempts (default: 2)
+        #[arg(long, default_value = "2")]
+        retry_delay: u64,
+        /// Enable debug output
+        #[arg(long)]
+        debug: bool,
+        /// Registry username for OCI authentication
+        #[arg(short = 'u', long, env = "FLS_REGISTRY_USERNAME")]
+        username: Option<String>,
+        /// Registry password for OCI authentication (or use FLS_REGISTRY_PASSWORD env)
+        #[arg(short = 'p', long, env = "FLS_REGISTRY_PASSWORD")]
+        password: Option<String>,
+    },
+}
+
+/// The index `fls extract` writes, mapping each partition to its file name in the output directory.
+const PARTITIONS_INDEX: &str = "partitions.json";
+
+/// A directory removed, with whatever is left in it, when dropped.
+struct StagingDir(PathBuf);
+
+impl StagingDir {
+    fn create(parent: &Path) -> Result<Self, String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = parent.join(format!(".extract-{}-{}", std::process::id(), nanos));
+        std::fs::create_dir(&path)
+            .map_err(|e| format!("cannot create {}: {}", path.display(), e))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Extract an image's partitions into `output_dir`, all or nothing.
+///
+/// Partitions are downloaded into a staging directory inside `output_dir` and moved into place
+/// only once every one has been written, so a failed run never leaves a half-written file under a
+/// final name. A stale index is removed first and the new one written last (through a temporary
+/// file), so `partitions.json` only ever describes a completed run. File names in the index are
+/// relative to the directory it is in, so it stays valid wherever that directory is read from.
+async fn run_extract(
+    reference: &str,
+    options: &fls::OciOptions,
+    output_dir: &Path,
+    targets: &[(String, String)],
+) -> Result<BTreeMap<String, String>, String> {
+    let index_path = output_dir.join(PARTITIONS_INDEX);
+    match std::fs::remove_file(&index_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot remove {}: {}", index_path.display(), e)),
+    }
+
+    let staging = StagingDir::create(output_dir)?;
+    let extracted = match fls::oci::extract_files_by_annotations_with_overrides_to_dir(
+        reference, options, &staging.0, targets,
+    )
+    .await
+    {
+        Ok(Some(partitions)) => partitions,
+        // Only with -t targets on an image without partition annotations whose layer titles
+        // they do not name. Unlike `fastboot`, `extract` has no file-pattern fallback.
+        Ok(None) => {
+            return Err(
+                "the image has no partition annotations, and no -t target names one of \
+                        its layer titles (extract does not search inside layer archives)"
+                    .to_string(),
+            )
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    let mut index = BTreeMap::new();
+    let mut placed: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut partitions: Vec<_> = extracted.into_iter().collect();
+    partitions.sort();
+    for (partition, staged) in partitions {
+        let name = format!("{}.img", partition);
+        let destination = output_dir.join(&name);
+        // Two -t targets may name the same layer; each partition still gets a file of its own.
+        if let Some(first) = placed.get(&staged) {
+            std::fs::copy(first, &destination)
+                .map_err(|e| format!("cannot copy to {}: {}", destination.display(), e))?;
+        } else {
+            std::fs::rename(&staged, &destination)
+                .map_err(|e| format!("cannot move into {}: {}", destination.display(), e))?;
+            placed.insert(staged, destination);
+        }
+        index.insert(partition, name);
+    }
+
+    let json = serde_json::to_vec_pretty(&index).map_err(|e| e.to_string())?;
+    let tmp = output_dir.join(format!(".{}.tmp", PARTITIONS_INDEX));
+    std::fs::write(&tmp, json).map_err(|e| format!("cannot write {}: {}", tmp.display(), e))?;
+    std::fs::rename(&tmp, &index_path)
+        .map_err(|e| format!("cannot write {}: {}", index_path.display(), e))?;
+    Ok(index)
 }
 
 #[tokio::main]
@@ -400,6 +528,61 @@ async fn main() {
                 Err(e) => {
                     eprintln!("Error: {}", e);
                     println!("Result: FLASH_FAILED");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Extract {
+            image_ref,
+            output_dir,
+            targets,
+            cacert,
+            insecure_tls,
+            max_retries,
+            retry_delay,
+            debug,
+            username,
+            password,
+        } => {
+            let Some(reference) = image_ref.strip_prefix("oci://") else {
+                eprintln!("Error: extract expects an OCI image reference prefixed with 'oci://'");
+                eprintln!("  Example: fls extract oci://quay.io/org/image:latest ./partitions");
+                std::process::exit(1);
+            };
+            if username.is_some() != password.is_some() {
+                eprintln!("Error: OCI authentication requires both --username and --password");
+                std::process::exit(1);
+            }
+            if let Err(e) = std::fs::create_dir_all(&output_dir) {
+                eprintln!("Error: cannot create {}: {}", output_dir.display(), e);
+                std::process::exit(1);
+            }
+
+            let options = fls::OciOptions {
+                common: fls::FlashOptions {
+                    insecure_tls,
+                    cacert,
+                    debug,
+                    ..fls::FlashOptions::default()
+                },
+                username,
+                password,
+                file_pattern: None,
+                max_retries,
+                retry_delay_secs: retry_delay,
+                annotation_schemas: vec![],
+            };
+
+            match run_extract(reference, &options, &output_dir, &targets).await {
+                Ok(index) => {
+                    for (partition, file) in &index {
+                        println!("  {} -> {}", partition, file);
+                    }
+                    println!("Result: EXTRACT_COMPLETED");
+                }
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    println!("Result: EXTRACT_FAILED");
                     std::process::exit(1);
                 }
             }
