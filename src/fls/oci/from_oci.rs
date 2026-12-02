@@ -624,7 +624,7 @@ pub async fn extract_files_by_annotations_to_dir(
                 println!(
                     "Extracting {} from layer {} for partition {}",
                     title,
-                    &layer.digest[0..12],
+                    layer.digest.get(..12).unwrap_or(&layer.digest),
                     partition
                 );
 
@@ -753,8 +753,8 @@ pub async fn extract_files_by_annotations_with_overrides_to_dir(
                     eprintln!(
                         "Warning: duplicate OCI title '{}': keeping layer {}, ignoring layer {}",
                         title,
-                        &existing.digest[..12.min(existing.digest.len())],
-                        &layer.digest[..12.min(layer.digest.len())],
+                        existing.digest.get(..12).unwrap_or(&existing.digest),
+                        layer.digest.get(..12).unwrap_or(&layer.digest),
                     );
                 } else {
                     title_to_layer.insert(title.clone(), layer);
@@ -783,7 +783,7 @@ pub async fn extract_files_by_annotations_with_overrides_to_dir(
                 println!(
                     "Extracting {} from layer {} for partition {}",
                     title,
-                    &layer.digest[0..12],
+                    layer.digest.get(..12).unwrap_or(&layer.digest),
                     partition
                 );
 
