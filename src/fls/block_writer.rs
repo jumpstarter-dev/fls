@@ -1,6 +1,7 @@
 use std::alloc::{alloc, dealloc, Layout};
 use std::fs::OpenOptions;
 use std::io::{self, Seek, Write};
+use std::ops::Range;
 use std::os::unix::fs::OpenOptionsExt;
 use std::ptr::NonNull;
 use tokio::sync::mpsc;
@@ -10,6 +11,15 @@ use super::ssh_writer::{parse_ssh_target, SshBlockWriter, SshTarget};
 
 const BLOCK_SIZE: usize = 1024 * 1024; // 1MB blocks for better throughput
 const ALIGNMENT: usize = 4096; // 4KB alignment for direct I/O
+
+/// Zero runs shorter than this are written as data: zeroing in place flushes the
+/// write buffer, which costs more than it saves on short runs (e.g. the 4 KiB
+/// FILL chunks img2simg emits between RAW chunks).
+const ZERO_IN_PLACE_MIN: u64 = BLOCK_SIZE as u64;
+
+/// BLKZEROOUT step, so progress keeps moving through multi-GiB zero runs.
+#[cfg(target_os = "linux")]
+const ZEROOUT_STEP: u64 = 256 * 1024 * 1024;
 
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
@@ -22,6 +32,8 @@ mod linux_ioctl {
     // BLKGETSIZE64 - get device size in bytes (u64)
     // This uses the nix crate to generate the correct ioctl number for the target architecture
     ioctl_read!(blkgetsize64, 0x12, 114, u64);
+    // BLKZEROOUT - zero the byte range {start, len}; declared _IO(0x12, 127) although it takes a pointer
+    nix::ioctl_write_ptr_bad!(blkzeroout, nix::request_code_none!(0x12, 127), [u64; 2]);
 }
 
 #[cfg(target_os = "macos")]
@@ -119,9 +131,19 @@ fn open_for_regular_file_with_flags(path: &str, flags: libc::c_int) -> io::Resul
         .open(path)
 }
 
+/// What the writer opened, which decides how long zero runs are produced.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// Opened with truncate, and sparse writes only move forward, so any range
+    /// not yet written already reads as zeros.
+    RegularFile,
+    Device,
+}
+
 /// BlockWriter handles writing data to a block device with direct I/O
 pub(crate) struct BlockWriter {
     file: std::fs::File,
+    target: Target,
     buffer: AlignedBuffer,
     buffer_pos: usize, // Current position in buffer
     bytes_written: u64,
@@ -298,8 +320,15 @@ impl BlockWriter {
         // Direct I/O requires buffer to be aligned to sector size (typically 512 or 4096)
         let buffer = AlignedBuffer::new(BLOCK_SIZE, ALIGNMENT);
 
+        let target = if file.metadata()?.is_file() {
+            Target::RegularFile
+        } else {
+            Target::Device
+        };
+
         Ok(Self {
             file,
+            target,
             buffer,
             buffer_pos: 0,
             bytes_written: 0,
@@ -376,6 +405,80 @@ impl BlockWriter {
         Ok(())
     }
 
+    /// Write `bytes` repetitions of the 4-byte `pattern` at the current position.
+    ///
+    /// Long zero runs skip the write path: a regular file already reads as zeros
+    /// there, and a Linux block device zeroes them with BLKZEROOUT, which the
+    /// kernel offloads to the device when it supports Write Zeroes. Unaligned
+    /// edges are still written as data.
+    pub(crate) fn fill(&mut self, pattern: [u8; 4], bytes: u64) -> io::Result<()> {
+        let start = self.bytes_written;
+        let end = start + bytes;
+        let align = ALIGNMENT as u64;
+        let span = start.next_multiple_of(align)..end / align * align;
+        let zero_in_place = pattern == [0; 4]
+            && match self.target {
+                Target::RegularFile => true,
+                Target::Device => cfg!(target_os = "linux"),
+            };
+        if !zero_in_place || span.end < span.start + ZERO_IN_PLACE_MIN {
+            return self.write_pattern(pattern, bytes);
+        }
+        self.write_pattern(pattern, span.start - start)?;
+        self.flush_buffer()?;
+        if self.target == Target::Device {
+            self.zero_device_range(span.clone())?;
+        }
+        self.seek(span.end)?;
+        self.write_pattern(pattern, end - span.end)
+    }
+
+    /// Write the pattern as data through the buffer.
+    fn write_pattern(&mut self, pattern: [u8; 4], bytes: u64) -> io::Result<()> {
+        // Create a 4KB buffer filled with the pattern (matches ALIGNMENT)
+        const FILL_BUFFER_SIZE: usize = 4096;
+        let mut buffer = [0u8; FILL_BUFFER_SIZE];
+        for chunk in buffer.as_chunks_mut::<4>().0 {
+            *chunk = pattern;
+        }
+
+        let mut remaining = bytes;
+        while remaining > 0 {
+            let to_write = (remaining as usize).min(FILL_BUFFER_SIZE);
+            self.write(&buffer[..to_write])?;
+            remaining -= to_write as u64;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn zero_device_range(&mut self, span: Range<u64>) -> io::Result<()> {
+        use std::os::unix::io::AsRawFd;
+
+        let mut offset = span.start;
+        while offset < span.end {
+            let len = (span.end - offset).min(ZEROOUT_STEP);
+            // Safety: the fd is open for writing and the argument is a valid [u64; 2].
+            unsafe { linux_ioctl::blkzeroout(self.file.as_raw_fd(), &[offset, len]) }.map_err(
+                |e| {
+                    io::Error::new(
+                        io::Error::from(e).kind(),
+                        format!("BLKZEROOUT of {len} bytes at offset {offset}: {e}"),
+                    )
+                },
+            )?;
+            offset += len;
+            let _ = self.written_progress_tx.send(offset);
+        }
+        Ok(())
+    }
+
+    /// fill() zeroes devices in place only on Linux.
+    #[cfg(not(target_os = "linux"))]
+    fn zero_device_range(&mut self, _span: Range<u64>) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Flush the internal buffer to disk
     fn flush_buffer(&mut self) -> io::Result<()> {
         if self.buffer_pos == 0 {
@@ -439,6 +542,11 @@ impl BlockWriter {
     /// Flush any remaining data and sync to disk
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         self.flush_buffer()?;
+        // Trailing zero runs and DONT_CARE regions were skipped, not written; size
+        // the file to the full image (this also drops O_DIRECT tail padding).
+        if self.target == Target::RegularFile {
+            self.file.set_len(self.bytes_written)?;
+        }
         // On macOS, avoid flush() and sync() on block devices as they can cause ioctl errors
         // The data is already written to the kernel buffer, and macOS will flush it automatically
         #[cfg(target_os = "macos")]
@@ -520,9 +628,7 @@ impl AsyncBlockWriter {
                 let result = match cmd {
                     WriterCommand::Write(data) => writer.write(&data),
                     WriterCommand::Seek(offset) => writer.seek(offset),
-                    WriterCommand::Fill { pattern, bytes } => {
-                        write_fill_pattern(&mut writer, &pattern, bytes)
-                    }
+                    WriterCommand::Fill { pattern, bytes } => writer.fill(pattern, bytes),
                 };
 
                 if let Err(e) = result {
@@ -651,26 +757,6 @@ impl DeviceWriter {
     }
 }
 
-/// Helper to write fill pattern efficiently.
-/// Alignment for O_DIRECT is handled by BlockWriter's internal buffer and flush_buffer(),
-/// which rounds up to ALIGNMENT when flushing partial blocks.
-fn write_fill_pattern(writer: &mut BlockWriter, pattern: &[u8; 4], bytes: u64) -> io::Result<()> {
-    // Create a 4KB buffer filled with the pattern (matches ALIGNMENT)
-    const FILL_BUFFER_SIZE: usize = 4096;
-    let mut buffer = [0u8; FILL_BUFFER_SIZE];
-    for chunk in buffer.as_chunks_mut::<4>().0 {
-        *chunk = *pattern;
-    }
-
-    let mut remaining = bytes;
-    while remaining > 0 {
-        let to_write = (remaining as usize).min(FILL_BUFFER_SIZE);
-        writer.write(&buffer[..to_write])?;
-        remaining -= to_write as u64;
-    }
-    Ok(())
-}
-
 /// Check if a path is a block device
 #[allow(dead_code)]
 pub(crate) fn is_block_device(path: &str) -> io::Result<bool> {
@@ -718,5 +804,61 @@ pub(crate) fn get_device_size(path: &str) -> io::Result<u64> {
                 Err(io::Error::last_os_error())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn open(path: &std::path::Path) -> BlockWriter {
+        let path = path.to_str().unwrap();
+        BlockWriter::new(path, mpsc::unbounded_channel().0, false, false).unwrap()
+    }
+
+    #[test]
+    fn long_zero_runs_in_regular_files_become_holes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.img");
+        let mut writer = open(&path);
+        let head: Vec<u8> = (0..5000).map(|i| (i % 251) as u8 | 1).collect();
+        let zeros = 4 * 1024 * 1024 + 100; // unaligned at both ends
+        writer.write(&head).unwrap();
+        writer.fill([0; 4], zeros).unwrap();
+        writer.write(b"tail").unwrap();
+        // Trailing zero run and DONT_CARE seek: neither is written, flush sizes the file.
+        writer.fill([0; 4], 2 * 1024 * 1024).unwrap();
+        let end = writer.bytes_written() + 3 * 4096;
+        writer.seek(end).unwrap();
+        writer.flush().unwrap();
+
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!(data.len() as u64, end);
+        let tail_at = head.len() + zeros as usize;
+        assert_eq!(&data[..head.len()], &head[..]);
+        assert!(data[head.len()..tail_at].iter().all(|&b| b == 0));
+        assert_eq!(&data[tail_at..tail_at + 4], b"tail");
+        assert!(data[tail_at + 4..].iter().all(|&b| b == 0));
+        let allocated = std::fs::metadata(&path).unwrap().blocks() * 512;
+        assert!(allocated < 1024 * 1024, "{allocated} bytes allocated");
+    }
+
+    #[test]
+    fn patterns_and_short_zero_runs_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.img");
+        let mut writer = open(&path);
+        let pattern = [0xde, 0xad, 0xbe, 0xef];
+        let pattern_bytes = 3 * 1024 * 1024 + 8;
+        writer.fill(pattern, pattern_bytes).unwrap();
+        writer.fill([0; 4], 4096).unwrap();
+        writer.write(b"end").unwrap();
+        writer.flush().unwrap();
+
+        let mut expected = pattern.repeat(pattern_bytes as usize / 4);
+        expected.extend([0; 4096]);
+        expected.extend(b"end");
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
     }
 }
