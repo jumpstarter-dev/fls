@@ -1365,3 +1365,57 @@ async fn local_source_cli_fails_cleanly_without_retries() {
         }
     }
 }
+
+async fn run_fls_from(
+    dir: &std::path::Path,
+    source: &str,
+    device: &std::path::Path,
+) -> std::process::Output {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fls"));
+    cmd.current_dir(dir)
+        .arg("from")
+        .arg(source)
+        .arg(device)
+        .args(["--progress-interval", "0", "--newline-progress"])
+        .kill_on_drop(true);
+    tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn local_source_cli_skips_long_zero_runs_in_sparse_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sparse, expected) = common::zero_heavy_sparse_image();
+    std::fs::write(dir.path().join("disk.simg"), &sparse).unwrap();
+    let device = dir.path().join("device");
+
+    let output = run_fls_from(dir.path(), "disk.simg", &device).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("Result: FLASH_COMPLETED"), "{stdout}");
+    common::assert_sparse_flash(&device, &expected, "local simg");
+}
+
+/// Regression: flash_from kept an error-channel sender alive, so every run
+/// waited out the error printer's 2 s shutdown timeout after finishing.
+#[tokio::test]
+async fn local_source_cli_exits_once_the_flash_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("image.img"), vec![0x5a; 64 * 1024]).unwrap();
+
+    let start = std::time::Instant::now();
+    let output = run_fls_from(dir.path(), "image.img", &dir.path().join("device")).await;
+    let elapsed = start.elapsed();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "took {elapsed:?}"
+    );
+}

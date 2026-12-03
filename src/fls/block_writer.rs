@@ -861,4 +861,76 @@ mod tests {
         expected.extend(b"end");
         assert_eq!(std::fs::read(&path).unwrap(), expected);
     }
+
+    #[test]
+    fn zero_runs_with_o_direct_stay_aligned_and_trim_padding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.img");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut writer = BlockWriter::new(path.to_str().unwrap(), tx, false, true).unwrap();
+        let head = vec![0xab; 5000];
+        let zeros = 4 * 1024 * 1024 + 100;
+        writer.write(&head).unwrap();
+        // Zeroing in place flushes mid-stream; O_DIRECT rejects a misaligned write.
+        writer.fill([0; 4], zeros).unwrap();
+        writer.write(b"end").unwrap(); // the final flush pads this to 4096 bytes
+        writer.flush().unwrap();
+
+        let mut expected = head.clone();
+        expected.resize(head.len() + zeros as usize, 0);
+        expected.extend(b"end");
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+
+    /// Run as root: `cargo test --lib --no-run`, then
+    /// `sudo <test binary> --ignored zero_runs_on_block_devices`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root to attach a loop device"]
+    fn zero_runs_on_block_devices_are_zeroed_in_place() {
+        use std::process::Command;
+
+        struct Detach(String);
+        impl Drop for Detach {
+            fn drop(&mut self) {
+                let _ = Command::new("losetup").args(["--detach", &self.0]).status();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let backing = dir.path().join("backing.img");
+        // Non-zero backing: a zero run that was skipped instead of zeroed shows up as 0xff.
+        std::fs::write(&backing, vec![0xff; 16 * 1024 * 1024]).unwrap();
+        let attach = Command::new("losetup")
+            .args(["--find", "--show"])
+            .arg(&backing)
+            .output()
+            .unwrap();
+        assert!(
+            attach.status.success(),
+            "{}",
+            String::from_utf8_lossy(&attach.stderr)
+        );
+        let device = String::from_utf8(attach.stdout).unwrap().trim().to_string();
+        let _detach = Detach(device.clone());
+
+        let mut writer =
+            BlockWriter::new(&device, mpsc::unbounded_channel().0, false, false).unwrap();
+        assert!(writer.target == Target::Device);
+        let head = vec![0xab; 5000];
+        let zeros = 8 * 1024 * 1024 + 100;
+        writer.write(&head).unwrap();
+        writer.fill([0; 4], zeros).unwrap();
+        writer.write(b"tail").unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let data = std::fs::read(&device).unwrap();
+        let tail_at = head.len() + zeros as usize;
+        assert_eq!(&data[..head.len()], &head[..]);
+        assert!(data[head.len()..tail_at].iter().all(|&b| b == 0));
+        assert_eq!(&data[tail_at..tail_at + 4], b"tail");
+        // Devices are not resized: everything past the image is untouched.
+        assert!(data[tail_at + 4..].iter().all(|&b| b == 0xff));
+    }
 }
