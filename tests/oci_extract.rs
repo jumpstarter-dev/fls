@@ -736,3 +736,99 @@ async fn test_blob_truncation_triggers_retry_and_succeeds() {
         total_blob_requests
     );
 }
+
+/// Serve `blob` as the only layer of an image and flash it to `device` with the CLI.
+async fn flash_oci_layer(media_type: &str, blob: Vec<u8>, device: &Path) -> std::process::Output {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let digest = "sha256:layer";
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": "sha256:config",
+            "size": 2
+        },
+        "layers": [{ "mediaType": media_type, "digest": digest, "size": blob.len() }]
+    });
+    let (address, server) = spawn_oci_server(
+        format!("/v2/{REPO}/manifests/{TAG}"),
+        format!("/v2/{REPO}/blobs/{digest}"),
+        manifest.to_string().into_bytes(),
+        blob,
+    )
+    .await;
+    let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/test_certs/ca-cert.pem");
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_fls"));
+    command
+        .arg("from")
+        .arg(format!("oci://{address}/{REPO}:{TAG}"))
+        .arg(device)
+        .arg("--cacert")
+        .arg(&ca)
+        .args(["--progress-interval", "0", "--newline-progress"])
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(60), command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+    output
+}
+
+fn assert_flash_completed(output: &std::process::Output, case: &str) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{case}: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains("Result: FLASH_COMPLETED"),
+        "{case}: {stdout}"
+    );
+}
+
+/// Disk-image layers stream straight to the writer (no tar).
+#[tokio::test]
+async fn oci_cli_flashes_sparse_layers() {
+    let (sparse, expected) = common::zero_heavy_sparse_image();
+    for (media_type, blob) in [
+        ("application/vnd.embedded.disk.simg", sparse.clone()),
+        (
+            "application/vnd.embedded.disk.simg+gzip",
+            common::compress_gz(&sparse),
+        ),
+        (
+            "application/vnd.embedded.disk.simg+xz",
+            common::compress_xz(&sparse),
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let device = dir.path().join("device");
+        let output = flash_oci_layer(media_type, blob, &device).await;
+        assert_flash_completed(&output, media_type);
+        common::assert_sparse_flash(&device, &expected, media_type);
+    }
+}
+
+/// A tar layer goes through tar extraction and the external decompressor.
+#[tokio::test]
+async fn oci_cli_flashes_sparse_image_from_tar_layer() {
+    let (sparse, expected) = common::zero_heavy_sparse_image();
+    // Content detection only recognizes POSIX ustar magic, not build_tar's GNU headers.
+    let mut blob = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut blob);
+        let mut header = Header::new_ustar();
+        header.set_mode(0o644);
+        header.set_size(sparse.len() as u64);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "disk.img", sparse.as_slice())
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let dir = tempdir().unwrap();
+    let device = dir.path().join("device");
+    let output = flash_oci_layer("application/vnd.embedded.disk.raw", blob, &device).await;
+    assert_flash_completed(&output, "tar layer");
+    common::assert_sparse_flash(&device, &expected, "tar layer");
+}

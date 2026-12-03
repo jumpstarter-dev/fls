@@ -539,10 +539,12 @@ pub async fn flash_from(
     // buffer cannot deadlock it (e.g. the SSH connection breaks mid-flash).
     let (writer_done_tx, mut writer_done_rx) = tokio::sync::watch::channel(false);
 
-    // Spawn background task to read decompressed data and write to block device
-    let error_tx_clone = error_tx.clone();
+    // Spawn background task to read decompressed data and write to block device.
+    // error_tx moves into the task rather than being cloned: the error printer
+    // exits when the last sender drops, and a sender held here kept it alive
+    // until its 2 s shutdown timeout on every run.
     let debug = options.common.debug;
-    let writer_handle = {
+    let mut writer_handle = {
         let writer = block_writer;
         let done_tx = writer_done_tx;
         tokio::spawn(async move {
@@ -574,7 +576,7 @@ pub async fn flash_from(
                                         buffered_data.len()
                                     );
                                 }
-                                write_regular_data(buffered_data, &writer, &error_tx_clone).await?;
+                                write_regular_data(buffered_data, &writer, &error_tx).await?;
                             }
                         }
                         break;
@@ -607,21 +609,21 @@ pub async fn flash_from(
                                 consumed_bytes,
                                 remaining,
                                 &writer,
-                                &error_tx_clone,
+                                &error_tx,
                                 debug,
                             )
                             .await?;
                             format_determined = true;
                         }
                         DetectionResult::Error(msg) => {
-                            let _ = error_tx_clone.send(msg.clone());
+                            let _ = error_tx.send(msg.clone());
                             return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
                         }
                     }
                 } else if let Some(ref mut p) = parser {
-                    process_sparse_data(p, &data, &writer, &error_tx_clone, debug).await?;
+                    process_sparse_data(p, &data, &writer, &error_tx, debug).await?;
                 } else {
-                    write_regular_data(data, &writer, &error_tx_clone).await?;
+                    write_regular_data(data, &writer, &error_tx).await?;
                 }
             }
 
@@ -766,8 +768,9 @@ pub async fn flash_from(
         progress.final_decompress_rate = Some(mb_decompressed / elapsed.as_secs_f64());
     }
 
-    // Wait for writer to complete
-    loop {
+    // Wait for writer to complete; the tick only refreshes progress, so the
+    // writer finishing ends the wait at once.
+    let writer_result = loop {
         // Update progress from channels
         let mut updated = false;
 
@@ -780,17 +783,14 @@ pub async fn flash_from(
             let _ = progress.update_progress(None, update_interval, false);
         }
 
-        // Check if writer is done
-        if writer_handle.is_finished() {
-            break;
+        tokio::select! {
+            result = &mut writer_handle => break result,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
-
-        // Small sleep to avoid busy waiting
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    };
 
     // Get final result from writer
-    match writer_handle.await {
+    match writer_result {
         Ok(Ok(final_bytes)) => progress.bytes_written = final_bytes,
         Ok(Err(e)) => {
             eprintln!();
