@@ -23,26 +23,61 @@ jobs:
         with:
           persist-credentials: false
 
-      # build the QNX cross binary in the fedora container (remote/ has its
-      # own Containerfile with the cross toolchain)
-      - name: Build in fedora container (podman)
+      - name: Install toolchains
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq podman
+          sudo apt-get install -y -qq podman \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf
+
+      # build the QNX cross binary in the fedora container (remote/ has its
+      # own Containerfile with the cross toolchain)
+      - name: Build QNX write head (fedora container, podman)
+        run: |
           podman build -t fls-wh-builder remote/
           podman run --rm -v "$GITHUB_WORKSPACE":/src -w /src fls-wh-builder \
             make -C remote LD=aarch64-linux-gnu-ld STUB_LD=aarch64-linux-gnu-ld
 
-      # the QNX binary can't run on a linux runner, so verify the artifact:
-      # aarch64 ELF, QNX interpreter, correct SONAME and NEEDED entries
-      - name: Verify artifact
+      # Linux stub write heads (QNX-style: custom entry + unversioned stub
+      # libc): no glibc version references, run on any glibc target
+      - name: Build Linux write heads (aarch64, arm stubs)
+        run: make -C remote linux
+
+      # build the native (runner) binary too (x86_64-linux)
+      - name: Build native (x86_64-linux)
+        run: make -C remote native
+
+      # verify the artifacts: correct ELF arch, dynamic libc dependency, and
+      # for the stub write heads: ZERO glibc versioned symbol references (the
+      # whole point of the stub build — they must start on any glibc,
+      # including old embedded libc). Plus a size guard against link
+      # regressions.
+      - name: Verify artifacts
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq binutils-aarch64-linux-gnu
           file remote/flswh-aarch64-qnx7 | grep -q 'ARM aarch64'
           file remote/flswh-aarch64-qnx7 | grep -q '/usr/lib/ldqnx-64.so.2'
           aarch64-linux-gnu-readelf -d remote/flswh-aarch64-qnx7 | grep -q 'NEEDED.*libc.so.5'
           aarch64-linux-gnu-readelf -d remote/stubs/libc.min.so_stub.so | grep -q 'SONAME.*libc.so.5'
+          file remote/flswh-aarch64-linux | grep -q 'ARM aarch64'
+          aarch64-linux-gnu-readelf -d remote/flswh-aarch64-linux | grep -q 'NEEDED.*libc.so.6'
+          file remote/flswh-arm-linux | grep -q 'ARM, EABI5'
+          arm-linux-gnueabihf-readelf -d remote/flswh-arm-linux | grep -q 'NEEDED.*libc.so.6'
+          for f in remote/flswh-aarch64-linux remote/flswh-arm-linux; do
+            if readelf -V "$f" 2>/dev/null | grep -q GLIBC; then
+              echo "::error::$f has glibc version references — stub build regression"
+              exit 1
+            fi
+            size=$(stat -c%s "$f")
+            if [ "$size" -gt 262144 ]; then
+              echo "::error::$f is $size bytes (> 256 KiB); write heads should be tens of KiB"
+              exit 1
+            fi
+          done
+          size=$(stat -c%s remote/flswh-x86_64-linux)
+          if [ "$size" -gt 262144 ]; then
+            echo "::error::flswh-x86_64-linux is $size bytes (> 256 KiB)"
+            exit 1
+          fi
 
       - name: Upload flswh-aarch64-qnx7
         uses: actions/upload-artifact@v4
@@ -50,6 +85,92 @@ jobs:
           name: flswh-aarch64-qnx7
           path: remote/flswh-aarch64-qnx7
           if-no-files-found: error
+
+      - name: Upload flswh-aarch64-linux
+        uses: actions/upload-artifact@v4
+        with:
+          name: flswh-aarch64-linux
+          path: remote/flswh-aarch64-linux
+          if-no-files-found: error
+
+      - name: Upload flswh-arm-linux
+        uses: actions/upload-artifact@v4
+        with:
+          name: flswh-arm-linux
+          path: remote/flswh-arm-linux
+          if-no-files-found: error
+
+      - name: Upload flswh-x86_64-linux
+        uses: actions/upload-artifact@v4
+        with:
+          name: flswh-x86_64-linux
+          path: remote/flswh-x86_64-linux
+          if-no-files-found: error
+
+      # Static (crt-based) variants: no runtime libc/loader dependency —
+      # for self-flashing where the target rootfs may be overwritten during
+      # the flash. Released as --wh-bin assets.
+      - name: Build static Linux write heads
+        run: make -C remote linux-static
+
+      - name: Upload flswh-aarch64-linux-static
+        uses: actions/upload-artifact@v4
+        with:
+          name: flswh-aarch64-linux-static
+          path: remote/flswh-aarch64-linux-static
+          if-no-files-found: error
+
+      - name: Upload flswh-arm-linux-static
+        uses: actions/upload-artifact@v4
+        with:
+          name: flswh-arm-linux-static
+          path: remote/flswh-arm-linux-static
+          if-no-files-found: error
+
+  # Attach the write head binaries (and checksums) to the release so users
+  # can --wh-bin them directly, or inspect/verify the embedded artifacts.
+  attach-write-heads:
+    name: Attach write heads to release
+    needs: write-head
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download write head artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: flswh-*
+          path: wh/
+          merge-multiple: true
+
+      - name: Compute checksums
+        run: |
+          cd wh
+          for f in flswh-*; do
+            sha256sum "$f" > "$f.sha256"
+          done
+
+      - name: Upload write heads to release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: |
+            wh/flswh-aarch64-qnx7
+            wh/flswh-aarch64-qnx7.sha256
+            wh/flswh-aarch64-linux
+            wh/flswh-aarch64-linux.sha256
+            wh/flswh-arm-linux
+            wh/flswh-arm-linux.sha256
+            wh/flswh-x86_64-linux
+            wh/flswh-x86_64-linux.sha256
+            wh/flswh-aarch64-linux-static
+            wh/flswh-aarch64-linux-static.sha256
+            wh/flswh-arm-linux-static
+            wh/flswh-arm-linux-static.sha256
+          tag_name: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build-and-release:
     name: Build and Release (${{ matrix.target }})
@@ -93,8 +214,9 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: flswh-aarch64-qnx7
+          pattern: flswh-*
           path: remote/
+          merge-multiple: true
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

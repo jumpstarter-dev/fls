@@ -76,30 +76,43 @@ class Elf:
         return None
 
 
-def build_stub(soname, funcs, variables, out):
+def build_stub(soname, funcs, variables, out, noop="ret", symtype="@function"):
     """Assemble + link a stub .so exporting `funcs` (STT_FUNC) and
-    `variables` (STT_OBJECT, 8 bytes each) with `soname`."""
-    # 1. Emit assembly: each function is a `ret` no-op, each variable is 8
+    `variables` (STT_OBJECT, 8 bytes each) with `soname`.
+
+    `noop` is the assembly instruction each function stub consists of
+    (`ret` on aarch64/x86_64; `bx lr` on 32-bit ARM). `symtype` is the
+    `.type` directive argument (`@function` on most assemblers; ARM gas
+    treats `@` as a comment and needs `"function"`)."""
+    # 1. Emit assembly: each function is a no-op, each variable is 8
     #    zero bytes. The linker only needs the names + types to be present.
     asm = out + '.s'
     with open(asm, 'w') as f:
         f.write('.text\n')
         for s in funcs:
-            f.write(f'.globl {s}\n.type {s}, @function\n{s}:\n  ret\n')
+            f.write(f'.globl {s}\n.type {s}, {symtype}\n{s}:\n  {noop}\n')
         if variables:
             f.write('.data\n')
             for s in variables:
-                f.write(f'.globl {s}\n.type {s}, @object\n.size {s}, 8\n{s}:\n  .quad 0\n')
+                f.write(f'.globl {s}\n.type {s}, {symtype}\n.size {s}, 8\n{s}:\n  .quad 0\n')
 
-    # 2. Assemble, then link into a shared library.
+    # 2. Assemble, then link into a shared library. STUB_CC defaults to the
+    #    QNX cross compiler; Linux stub builds point it at their cross gcc.
     obj = out + '.o'
-    subprocess.run(['aarch64-elf-gcc', '-c', asm, '-o', obj], check=True)
+    cc = os.environ.get('STUB_CC', 'aarch64-elf-gcc')
+    subprocess.run([cc, '-c', asm, '-o', obj], check=True)
     ld = os.environ.get('STUB_LD', 'ld.lld')
     subprocess.run([ld, '-shared', '-o', out, obj,
                     '--soname=' + soname], check=True)
 
     # 3. lld records --soname in DT_STRTPATH instead of DT_SONAME, so patch
-    #    DT_SONAME by hand after linking (see patch_soname).
+    #    DT_SONAME by hand after linking (see patch_soname). GNU ld writes
+    #    DT_SONAME correctly, and the patcher only understands 64-bit ELF,
+    #    so skip 32-bit artifacts (re-patching a correct 64-bit SONAME is a
+    #    harmless no-op).
+    with open(out, 'rb') as f:
+        if f.read(5)[4:5] != b'\x02':  # EI_CLASS != ELFCLASS64
+            return
     patch_soname(out, soname)
 
 
@@ -153,7 +166,9 @@ def compile_json(ir, out):
     """Build a stub .so from a JSON symbol manifest."""
     if ir.get('version', 1) != 1:
         raise SystemExit(f"unsupported json version {ir.get('version')}")
-    build_stub(ir['soname'], ir.get('funcs', []), ir.get('vars', []), out)
+    build_stub(ir['soname'], ir.get('funcs', []), ir.get('vars', []), out,
+               noop=ir.get('noop', 'ret'),
+               symtype=ir.get('symtype', '@function'))
 
 
 def main():

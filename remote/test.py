@@ -61,8 +61,16 @@ def main():
     binp = os.path.join(tmpdir, "fls-wh-native")
     blk = os.path.join(tmpdir, "blk")
 
-    # 1. build with the system compiler (system headers, not include/)
-    subprocess.run([find_cc(), "-O2", src, "-o", binp], check=True)
+    # Test a prebuilt binary (e.g. a cross-built stub write head) instead of
+    # compiling here, optionally through a runner prefix such as qemu:
+    #   FLS_WH_BIN=remote/flswh-aarch64-linux FLS_WH_RUNNER=qemu-aarch64 \
+    #       python3 test.py
+    binp = os.environ.get("FLS_WH_BIN") or binp
+    runner = os.environ.get("FLS_WH_RUNNER", "").split()
+
+    if not os.environ.get("FLS_WH_BIN"):
+        # 1. build with the system compiler (system headers, not include/)
+        subprocess.run([find_cc(), "-O2", src, "-o", binp], check=True)
 
     # 2. create a 1 MiB "device"
     with open(blk, "wb") as f:
@@ -85,7 +93,7 @@ def main():
     script += frame(OP_QUIT, b"")
 
     # 4. run
-    r = subprocess.run([binp, blk], input=script, capture_output=True)
+    r = subprocess.run([*runner, binp, blk], input=script, capture_output=True)
     if r.returncode != 0:
         sys.exit(f"fls-wh exited {r.returncode}\n"
                  f"stdout={r.stdout!r}\nstderr={r.stderr!r}")
@@ -129,7 +137,7 @@ def main():
     # A CRC mismatch is fatal and must not touch the device: the (distinct)
     # payload must not land at offset 0.
     bad = b"X" * 16
-    r = subprocess.run([binp, blk],
+    r = subprocess.run([*runner, binp, blk],
                        input=frame(OP_SEEK, struct.pack("<Q", 0))
                        + frame(OP_DATA, struct.pack("<I", len(bad)) + bad
                               + struct.pack("<I", 0xDEADBEEF))
@@ -147,7 +155,7 @@ def main():
 
     # An oversized DATA (above the 8 MiB cap) is rejected before staging.
     big = b"y" * ((8 << 20) + 1)
-    r = subprocess.run([binp, blk],
+    r = subprocess.run([*runner, binp, blk],
                        input=frame(OP_DATA, struct.pack("<I", len(big)) + big
                                   + struct.pack("<I", zlib.crc32(big))),
                        capture_output=True, timeout=60, check=True)
@@ -254,7 +262,7 @@ static int fault_sync(int fd) { (void)fd; errno = EIO; return -1; }
     # SIZE in the stream is never processed.
     empty = os.path.join(tmpdir, "empty")
     open(empty, "wb").close()
-    r = subprocess.run([binp, empty],
+    r = subprocess.run([*runner, binp, empty],
                        input=frame(OP_SIZE, b"x") + frame(OP_SIZE, b"") + frame(OP_QUIT, b""),
                        capture_output=True, timeout=10, check=True)
     assert parse(r.stdout) == [

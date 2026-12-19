@@ -1,3 +1,12 @@
+/* 64-bit file offsets on 32-bit targets. Without this, off_t is 32-bit and
+ * lseek(SEEK_END) fails with EOVERFLOW on block devices larger than 4 GiB
+ * (e.g. a 64 GiB SD card on a 32-bit ARM target). Must precede all includes;
+ * a no-op on 64-bit targets. Also passed via -D_FILE_OFFSET_BITS=64 in the
+ * Makefile for build lines that compile this file directly. */
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+
 #include <sys/types.h>
 #include <string.h>
 #include <unistd.h>
