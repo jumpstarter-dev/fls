@@ -124,8 +124,12 @@ flswh-arm-linux-static: fls-wh.c
 
 native: $(NATIVE_BIN) ## build fls-wh for the host (system compiler, no stubs)
 
+# On an aarch64 Linux host the native artifact name is the stub target's
+# (flswh-aarch64-linux), so `native` builds that instead of a second recipe.
+ifeq ($(filter $(NATIVE_BIN),flswh-aarch64-linux flswh-arm-linux),)
 $(NATIVE_BIN): fls-wh.c
 	cc $(SIZE_CFLAGS) $< -o $@ $(NATIVE_SIZE_LDFLAGS)
+endif
 
 # build the minimal stub .so from the minimal JSON (artifacts, gitignored)
 stubs: ## build the stub .so files from the JSON manifests
