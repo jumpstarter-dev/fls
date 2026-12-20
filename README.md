@@ -96,11 +96,19 @@ writable, it refuses to flash:
 - `--remount-ro` remounts them read-only first (`mount -o remount,ro` /
   `mount -ur`). On Linux the result is re-checked. The remount fails if a
   process has a file open for writing there; stop it and retry.
-- `--reboot` reboots the target after a successful flash (`reboot -f` /
-  `shutdown -f`). The command runs in an SSH session opened *before* the flash,
-  because logging in afterwards can fail: the running system still caches the
-  old filesystem. If the flash fails, the session closes without rebooting.
+- `--reboot` reboots the target after a successful flash. On Linux the write
+  head does it (raw `sync` + `reboot` system calls) once the client has
+  received `DONE`: it is already running from RAM, while any new process would
+  be loaded from the replaced filesystem. On QNX a shell session opened before
+  the flash runs `shutdown -f`. If the flash fails, nothing reboots.
 - `--force` flashes anyway.
+
+On Linux, mounted partitions of the target device are also passed to the
+write head as `--ro <partition>`. It sets the kernel's read-only flag on each
+(`BLKROSET`) before writing, so the running kernel can't write its cached view
+of the old filesystem over the new image: ext4, for example, records errors in
+the superblock even when mounted read-only. The flash goes through the whole
+device, which stays writable.
 
 To replace the running system (for example the root filesystem on an SD card):
 
@@ -108,8 +116,8 @@ To replace the running system (for example the root filesystem on an SD card):
 fls from image.img --remount-ro --reboot ssh://root@board/dev/mmcblk0
 ```
 
-After such a flash, don't remount the target's filesystems read-write or drop
-its caches; reboot (or power-cycle) straight away.
+Without `--reboot`, power-cycle the target after such a flash; don't remount
+its filesystems read-write or drop its caches.
 
 Remote zero fills use ZERO rather than transferring their contents. Adjacent
 DATA writes are coalesced into frames of up to 8 MiB, flushing before SEEK,

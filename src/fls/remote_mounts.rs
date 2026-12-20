@@ -31,6 +31,11 @@ pub(crate) struct RemoteMount {
     pub source: String,
     /// Device number (`major:minor`) on Linux; `None` on QNX.
     pub dev_id: Option<String>,
+    /// Linux: the block device node (e.g. `/dev/mmcblk0p2`, even when the
+    /// mount table says `/dev/root`); `None` on QNX.
+    pub block_device: Option<String>,
+    /// Linux: mounted from the whole target device rather than a partition.
+    pub whole_disk: bool,
     /// `Some` when the OS reports it (Linux: superblock options); `None`
     /// when unknown (QNX), which is treated as possibly writable.
     pub read_only: Option<bool>,
@@ -64,7 +69,7 @@ pub(crate) fn probe_command(os: TargetOs, quoted_device: &str) -> String {
             "d=$(readlink -f {quoted_device} 2>/dev/null); [ -n \"$d\" ] || d={quoted_device}; \
              b=${{d##*/}}; \
              for f in /sys/class/block/$b/dev /sys/class/block/$b/$b*/dev; do \
-             [ -r \"$f\" ] && echo \"DEV $(cat \"$f\")\"; done; \
+             [ -r \"$f\" ] && n=${{f%/dev}} && echo \"DEV $(cat \"$f\") ${{n##*/}}\"; done; \
              echo {MOUNTINFO_MARK}; cat /proc/self/mountinfo"
         ),
         TargetOs::Qnx => "PATH=/proc/boot:/usr/bin:/bin:/sbin:$PATH; mount".to_string(),
@@ -124,26 +129,35 @@ fn path_under(path: &str, mountpoint: &str) -> bool {
 /// Parse the Linux probe output. `upload_path` is where the write head will
 /// be uploaded (to detect it living on the target device).
 pub(crate) fn parse_linux_probe(text: &str, upload_path: &str) -> Probe {
-    let mut ids = Vec::new();
+    // "DEV <major:minor> <name>"; the first line is the whole device.
+    let mut devs: Vec<(String, Option<String>)> = Vec::new();
     let mut lines = text.lines();
     for line in lines.by_ref() {
         let line = line.trim();
         if line == MOUNTINFO_MARK {
             break;
         }
-        if let Some(id) = line.strip_prefix("DEV ") {
-            ids.push(id.trim().to_string());
+        if let Some(rest) = line.strip_prefix("DEV ") {
+            let mut parts = rest.split_whitespace();
+            if let Some(id) = parts.next() {
+                devs.push((id.to_string(), parts.next().map(|n| format!("/dev/{n}"))));
+            }
         }
     }
+    let ids: Vec<&String> = devs.iter().map(|(id, _)| id).collect();
     let entries: Vec<_> = lines.filter_map(parse_mountinfo_line).collect();
     let mounts = entries
         .iter()
-        .filter(|(id, ..)| ids.contains(id))
-        .map(|(id, mountpoint, source, ro)| RemoteMount {
-            mountpoint: mountpoint.clone(),
-            source: source.clone(),
-            dev_id: Some(id.clone()),
-            read_only: Some(*ro),
+        .filter_map(|(id, mountpoint, source, ro)| {
+            let index = devs.iter().position(|(d, _)| d == id)?;
+            Some(RemoteMount {
+                mountpoint: mountpoint.clone(),
+                source: source.clone(),
+                dev_id: Some(id.clone()),
+                block_device: devs[index].1.clone(),
+                whole_disk: index == 0,
+                read_only: Some(*ro),
+            })
         })
         .collect();
     // The mount holding the upload path is the one with the longest
@@ -152,7 +166,7 @@ pub(crate) fn parse_linux_probe(text: &str, upload_path: &str) -> Probe {
         .iter()
         .filter(|(_, mountpoint, ..)| path_under(upload_path, mountpoint))
         .max_by_key(|(_, mountpoint, ..)| mountpoint.len())
-        .is_some_and(|(id, ..)| ids.contains(id));
+        .is_some_and(|(id, ..)| ids.contains(&id));
     Probe {
         resolved: !ids.is_empty(),
         mounts,
@@ -180,6 +194,8 @@ pub(crate) fn parse_qnx_mounts(text: &str, device: &str) -> Probe {
                 mountpoint: mountpoint.to_string(),
                 source: special.to_string(),
                 dev_id: None,
+                block_device: None,
+                whole_disk: false,
                 read_only: None,
             })
         })
@@ -216,6 +232,26 @@ pub(crate) fn remount_ro_command(
         command.push_str(&format!(" && {remount} {}", quote(&mount.mountpoint)));
     }
     command
+}
+
+/// Block devices the write head should mark read-only (`--ro`) while it
+/// flashes: every partition of the target with a mounted filesystem, deduped.
+/// Mounts it can't guard (QNX, unresolved names, or a filesystem on the whole
+/// device, which the flash itself must write through) are returned separately.
+pub(crate) fn guard_devices(mounts: &[RemoteMount]) -> (Vec<String>, Vec<&RemoteMount>) {
+    let mut guards: Vec<String> = Vec::new();
+    let mut unguarded = Vec::new();
+    for mount in mounts {
+        match &mount.block_device {
+            Some(device) if !mount.whole_disk => {
+                if !guards.contains(device) {
+                    guards.push(device.clone());
+                }
+            }
+            _ => unguarded.push(mount),
+        }
+    }
+    (guards, unguarded)
 }
 
 pub(crate) const REBOOT_READY: &str = "FLS_REBOOT_READY";
@@ -266,9 +302,9 @@ mod tests {
     use super::*;
 
     const MOUNTINFO: &str = "\
-DEV 179:0
-DEV 179:1
-DEV 179:2
+DEV 179:0 mmcblk0
+DEV 179:1 mmcblk0p1
+DEV 179:2 mmcblk0p2
 FLS_MOUNTINFO
 16 1 179:2 / / rw,relatime - ext4 /dev/root rw
 17 16 0:5 / /dev rw,relatime - devtmpfs devtmpfs rw,size=40000k
@@ -365,6 +401,24 @@ ifs on /proc/boot type ifs
         assert!(!message.contains("/boot files"));
         assert!(message.contains("--remount-ro"));
         assert!(message.contains("--force"));
+    }
+
+    #[test]
+    fn guard_devices_resolves_partitions() {
+        let probe = parse_linux_probe(MOUNTINFO, "/tmp/fls-wh");
+        let (guards, unguarded) = guard_devices(&probe.mounts);
+        // /dev/root and its bind mount resolve to the same partition.
+        assert_eq!(guards, vec!["/dev/mmcblk0p2", "/dev/mmcblk0p1"]);
+        assert!(unguarded.is_empty());
+        let whole = parse_linux_probe(
+            "DEV 179:0 mmcblk0\nFLS_MOUNTINFO\n16 1 179:0 / /mnt ro - ext4 /dev/mmcblk0 ro\n",
+            "/tmp/x",
+        );
+        let (guards, unguarded) = guard_devices(&whole.mounts);
+        assert!(guards.is_empty());
+        assert_eq!(unguarded[0].mountpoint, "/mnt");
+        let qnx = parse_qnx_mounts("/dev/emmc0t177 on / type qnx6\n", "/dev/emmc0");
+        assert_eq!(guard_devices(&qnx.mounts).1.len(), 1);
     }
 
     #[test]

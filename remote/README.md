@@ -11,7 +11,7 @@ comes from an explicit `SYNC` (`fdatasync`; `fsync` on macOS, which has no
 ## Usage
 
 ```
-./flswh-<arch>-<os> <device>
+./flswh-<arch>-<os> <device> [--ro <partition>]... [--reboot]
 ```
 
 Opens `<device>` (`O_RDWR`), reports its size (`READY`), then reads framed
@@ -20,6 +20,18 @@ stdout. Intended to be driven by a remote client (e.g. over SSH). QUIT or
 EOF exits.
 Device I/O errors are reported (`ERR`), after which the write head exits;
 the client treats any `ERR` as fatal.
+
+Linux-only options (elsewhere they're rejected with `ERR` before `READY`):
+
+- `--ro <partition>`: before `READY`, set the kernel read-only flag
+  (`BLKROSET`) on that block device, typically a still-mounted partition of
+  `<device>`. The running kernel then can't write cached state of the old
+  filesystem over the new image. Failure is an `ERR` (op 0) before anything is
+  written. The flags are cleared on exit if nothing was written.
+- `--reboot`: if the session ends with `QUIT` right after a successful `SYNC`,
+  send `DONE`, wait for stdin to close, then `sync` and reboot using raw system
+  calls (no libc: it may be mapped from the filesystem just replaced). Exits 1
+  if the reboot call fails.
 
 ## Protocol
 

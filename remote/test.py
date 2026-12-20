@@ -271,6 +271,46 @@ static int fault_sync(int fd) { (void)fd; errno = EIO; return -1; }
         (R_DONE, struct.pack("<Q", 0)),
     ], r.stdout
 
+    # --ro: a partition that can't be marked read-only (here: doesn't exist;
+    # on non-Linux --ro is unsupported) is reported as ERR op 0 before READY,
+    # and the device is not touched. Malformed arguments are rejected too.
+    with open(blk, "rb") as f:
+        before = f.read()
+    for args in (["--ro", os.path.join(tmpdir, "no-such-partition")],
+                 ["--ro"], ["--bogus", "x"]):
+        r = subprocess.run([*runner, binp, blk, *args], input=frame(OP_QUIT, b""),
+                           capture_output=True, timeout=10)
+        recs = parse(r.stdout)
+        assert r.returncode != 0, (args, r.returncode)
+        assert len(recs) == 1 and recs[0][0] == R_ERR, (args, recs)
+        assert recs[0][1][1] == 0, (args, recs)  # op 0 = startup
+    with open(blk, "rb") as f:
+        assert f.read() == before, "device modified by a failed --ro start"
+
+    # --reboot: only attempted after QUIT that directly follows a successful
+    # SYNC, and only once the client has closed stdin. As a non-root user the
+    # reboot syscall fails (EPERM), which the head reports as exit code 1.
+    # Never run this part as root: it would reboot the machine.
+    if os.geteuid() != 0:
+        data16 = frame(OP_DATA, struct.pack("<I", 16) + bytes(16)
+                       + struct.pack("<I", zlib.crc32(bytes(16))))
+        cases = (
+            (seek0 + data16 + frame(OP_SYNC, b"") + frame(OP_QUIT, b""), 1),  # attempted
+            (seek0 + data16 + frame(OP_QUIT, b""), 0),                        # no SYNC
+            (seek0 + frame(OP_SYNC, b"") + data16 + frame(OP_QUIT, b""), 0),  # SYNC not last
+        )
+        linux_semantics = sys.platform.startswith("linux") or runner
+        for script, want_rc in cases:
+            r = subprocess.run([*runner, binp, blk, "--reboot"], input=script,
+                               capture_output=True, timeout=10)
+            recs = parse(r.stdout)
+            if not linux_semantics:  # unsupported: ERR before READY
+                assert r.returncode != 0 and recs[0][0] == R_ERR, recs
+                break
+            assert recs[-1][0] == R_DONE, recs
+            assert R_ERR not in [op for op, _ in recs], recs
+            assert r.returncode == want_rc, (want_rc, r.returncode, recs)
+
     print("native test OK")
 
 

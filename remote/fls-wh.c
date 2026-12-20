@@ -13,6 +13,62 @@
 #include <fcntl.h>
 #include <errno.h>
 
+#ifdef __linux__
+#include <sys/ioctl.h>
+#ifndef BLKROSET
+#define BLKROSET _IO(0x12, 93)  /* set a block device's read-only flag (<linux/fs.h>) */
+#endif
+
+/* --reboot uses raw system calls, not libc: libc is mapped from the old root
+ * filesystem, and after a self-flash any of its pages that were evicted
+ * would be re-read from blocks that now hold the new image. */
+#if defined(__aarch64__)
+#define HAVE_RAW_REBOOT 1
+#define NR_SYNC 81
+#define NR_REBOOT 142
+static long raw_syscall3(long nr, long a, long b, long c)
+{
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+    return x0;
+}
+#elif defined(__arm__)
+#define HAVE_RAW_REBOOT 1
+#define NR_SYNC 36
+#define NR_REBOOT 88
+/* naked: r7 holds the syscall number but may be the Thumb frame pointer */
+__attribute__((naked, noinline)) static long raw_syscall3(long nr, long a, long b, long c)
+{
+    __asm__ volatile(
+        "push {r7}\n\t"
+        "mov r7, r0\n\t"
+        "mov r0, r1\n\t"
+        "mov r1, r2\n\t"
+        "mov r2, r3\n\t"
+        "svc #0\n\t"
+        "pop {r7}\n\t"
+        "bx lr\n\t");
+}
+#elif defined(__x86_64__)
+#define HAVE_RAW_REBOOT 1
+#define NR_SYNC 162
+#define NR_REBOOT 169
+static long raw_syscall3(long nr, long a, long b, long c)
+{
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(nr), "D"(a), "S"(b), "d"(c)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+#endif
+#define REBOOT_MAGIC1 0xfee1deadL
+#define REBOOT_MAGIC2 672274793L
+#define REBOOT_CMD_RESTART 0x01234567L
+#endif
+
 /* macOS has no fdatasync(); fsync() is the equivalent. */
 #ifdef __APPLE__
 #define sync_file(fd) fsync(fd)
@@ -22,7 +78,19 @@
 
 /* fls-wh: a block-device write head.
  *
- * Usage: ./fls-wh <device>
+ * Usage: ./fls-wh <device> [--ro <partition>]...
+ *
+ * --ro (Linux only): before reporting READY, set the kernel read-only flag
+ * (BLKROSET) on each given block device, typically the partitions of
+ * <device> that are still mounted read-only. The old kernel then can't write
+ * its cached filesystem state (e.g. ext4 error info in the superblock) over
+ * the new image, while <device> itself stays writable. The flags are cleared
+ * again on exit if nothing was written; otherwise they stay until reboot.
+ * Failure to set one is reported as ERR (op 0) before anything is written.
+ *
+ * --reboot (Linux only): if the session ends with QUIT right after a
+ * successful SYNC (no ERR), send DONE, wait for the client to close stdin,
+ * then sync and reboot (raw syscalls). Exits 1 if the reboot call fails.
  *
  * Opens <device> (O_RDWR), reports its size, then reads framed commands from
  * fd 0 (stdin) and writes them to the device, emitting framed records to fd 1
@@ -259,11 +327,68 @@ static ssize_t read_all(int fd, unsigned char *buf, size_t len)
     return (ssize_t)len;
 }
 
+/* --ro partitions (see the usage comment) */
+#define MAX_RO 16
+static int ro_fd[MAX_RO];
+static int n_ro;
+
+static int str_eq(const char *a, const char *b)  /* no strcmp: keeps the stub manifests small */
+{
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+#ifdef __linux__
+static void clear_ro(void)
+{
+    int off = 0;
+    for (int i = 0; i < n_ro; i++)
+        ioctl(ro_fd[i], BLKROSET, &off);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { err_rec(ERR_DEV, 0, 22, 0); return 1; }  /* 22 = EINVAL */
+    int want_reboot = 0;
+    for (int i = 2; i < argc; i++) {
+        if (str_eq(argv[i], "--reboot")) {
+#ifdef HAVE_RAW_REBOOT
+            want_reboot = 1;
+            continue;
+#else
+            err_rec(ERR_NI, 0, 0, 0);  /* no reboot support on this OS/arch */
+            return 1;
+#endif
+        }
+        if (!str_eq(argv[i], "--ro") || i + 1 >= argc || n_ro >= MAX_RO) {
+            err_rec(ERR_NI, 0, 22, 0);
+            return 1;
+        }
+#ifdef __linux__
+        int on = 1;
+        int pfd = open(argv[++i], O_RDONLY);
+        if (pfd < 0 || ioctl(pfd, BLKROSET, &on) < 0) {
+            int e = errno;
+            clear_ro();
+            err_rec(ERR_DEV, 0, (unsigned)e, 0);
+            return 1;
+        }
+        ro_fd[n_ro++] = pfd;
+#else
+        err_rec(ERR_NI, 0, 0, 0);  /* no BLKROSET on this OS */
+        return 1;
+#endif
+    }
     int fd = open(argv[1], O_RDWR);
-    if (fd < 0) { err_rec(ERR_DEV, 0, (unsigned)errno, 0); return 1; }
+    if (fd < 0) {
+        int e = errno;
+#ifdef __linux__
+        clear_ro();
+#endif
+        err_rec(ERR_DEV, 0, (unsigned)e, 0);
+        return 1;
+    }
 
     long long sz = lseek(fd, 0, SEEK_END);
     int size_errno = sz < 0 ? errno : 0;
@@ -273,6 +398,8 @@ int main(int argc, char **argv)
     emit(R_READY, rp, sizeof rp);
 
     unsigned long long cur = 0;  /* current logical write position */
+    int synced = 0;   /* last command was a successful SYNC */
+    int quit = 0;     /* the session ended with QUIT (not EOF or ERR) */
     unsigned long long total = 0;
     crc_init();
 
@@ -284,8 +411,13 @@ int main(int argc, char **argv)
         if (!rreadn(pl, 4)) break;
         unsigned long long plen = rd_u32(pl);
 
-        if (op == OP_QUIT)
+        if (op != OP_QUIT)
+            synced = 0;  /* only a SYNC immediately before QUIT counts */
+
+        if (op == OP_QUIT) {
+            quit = 1;
             break;
+        }
 
         else if (op == OP_SIZE) {
             if (plen != 0) { err_rec(ERR_NI, OP_SIZE, 0, cur); break; }
@@ -411,6 +543,7 @@ int main(int argc, char **argv)
                 break;
             }
             ok_rec(OP_SYNC, cur, 0);
+            synced = 1;
         }
 
         else {  /* reserved (AUTH/HELLO) or unknown opcode */
@@ -419,8 +552,24 @@ int main(int argc, char **argv)
         }
     }
 
+#ifdef __linux__
+    if (total == 0)
+        clear_ro();  /* nothing changed on the device: the old filesystems may write again */
+#endif
     unsigned char dp[8];
     wr_u64(dp, total);
     emit(R_DONE, dp, sizeof dp);
+#ifdef HAVE_RAW_REBOOT
+    if (want_reboot && quit && synced) {
+        /* Wait until the client has read DONE and closed stdin. */
+        unsigned char c;
+        while (read(0, &c, 1) > 0) {}
+        raw_syscall3(NR_SYNC, 0, 0, 0);
+        raw_syscall3(NR_REBOOT, REBOOT_MAGIC1, REBOOT_MAGIC2, REBOOT_CMD_RESTART);
+        return 1;  /* reboot failed (e.g. missing CAP_SYS_BOOT) */
+    }
+#else
+    (void)want_reboot; (void)quit; (void)synced;
+#endif
     return 0;
 }
