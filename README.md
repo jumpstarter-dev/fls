@@ -52,11 +52,17 @@ fls from "https://example.com/image.img.xz" ssh://root@[::1]/dev/emmc0
 
 The legacy form `[user@]host:/device` is still accepted (no IPv6 or inline port).
 
-`fls` uploads its embedded aarch64-QNX write head over SSH, then streams framed
-commands. For another target architecture/OS, build the appropriate write head
-and use `--wh-bin /path/to/flswh`. When building from source, run
-`make remote-wh` before `cargo build` to embed the QNX binary; local-only builds
-work without it. See [remote/README.md](remote/README.md) for build instructions.
+`fls` uploads an embedded write head over SSH, then streams framed commands.
+Write heads are embedded for aarch64 QNX 7 and for Linux (aarch64, 32-bit
+arm hard-float, x86_64). The ARM Linux heads are built the QNX way — custom
+entry point plus an unversioned stub libc — so they carry no glibc version
+references and start on any glibc target (even 2.33-era embedded BSPs), at
+9–65 KiB; static variants are available for self-flashing (see
+[remote/README.md](remote/README.md)). For another target architecture/OS,
+build the appropriate write head and use `--wh-bin /path/to/flswh`. When
+building from source, run `make remote-wh` (QNX) and/or `make linux` (Linux)
+before `cargo build` to embed them; local-only builds work without them. See
+[remote/README.md](remote/README.md) for build instructions.
 
 SSH keys, agents, ports, and aliases use the system `ssh` and your
 `~/.ssh/config`. Set the port inline: `ssh://host:2222/dev/x`. `-p` remains
@@ -74,10 +80,11 @@ keys fail promptly. Key/agent authentication remains non-interactive unless
 `sshpass` is selected.
 
 Before uploading, `fls` queries the remote OS, CPU architecture, and release
-using `uname` (`-p` for the QNX processor, `-m` elsewhere). The embedded binary
-is selected only for aarch64 QNX 7. Other platforms require `--wh-bin` with a
-compatible write head; automatic Linux/macOS binary embedding can be added
-when those artifacts are available.
+using `uname` (`-p` for the QNX processor, `-m` elsewhere) and selects the
+matching embedded write head: aarch64 QNX 7, and Linux for aarch64, 32-bit
+arm (hard-float) and x86_64. A macOS write head can be built natively
+(`make native` on a Mac host) and is embedded when present. Other platforms
+require `--wh-bin` with a compatible write head.
 
 Remote zero fills use ZERO rather than transferring their contents. Adjacent
 DATA writes are coalesced into frames of up to 8 MiB, flushing before SEEK,

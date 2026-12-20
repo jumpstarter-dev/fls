@@ -21,7 +21,34 @@ const R_ERR: u8 = 0x84;
 const R_DONE: u8 = 0x85;
 const R_SIZE: u8 = 0x89;
 const CHUNK_SIZE: usize = 8 << 20;
-const EMBEDDED_WH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flswh-aarch64-qnx7"));
+// Write heads embedded at build time (see build.rs). An artifact that was
+// not built is an empty placeholder; select_embedded_wh() rejects it.
+const EMBEDDED_WHS: &[(&str, &[u8])] = &[
+    (
+        "flswh-aarch64-qnx7",
+        include_bytes!(concat!(env!("OUT_DIR"), "/flswh-aarch64-qnx7")),
+    ),
+    (
+        "flswh-aarch64-linux",
+        include_bytes!(concat!(env!("OUT_DIR"), "/flswh-aarch64-linux")),
+    ),
+    (
+        "flswh-arm-linux",
+        include_bytes!(concat!(env!("OUT_DIR"), "/flswh-arm-linux")),
+    ),
+    (
+        "flswh-x86_64-linux",
+        include_bytes!(concat!(env!("OUT_DIR"), "/flswh-x86_64-linux")),
+    ),
+    (
+        "flswh-aarch64-darwin",
+        include_bytes!(concat!(env!("OUT_DIR"), "/flswh-aarch64-darwin")),
+    ),
+    (
+        "flswh-x86_64-darwin",
+        include_bytes!(concat!(env!("OUT_DIR"), "/flswh-x86_64-darwin")),
+    ),
+];
 const REMOTE_WH: &str = "/tmp/fls-wh";
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -229,17 +256,58 @@ fn detect_target(
     Ok((fields[0].into(), fields[1].into(), fields[2].into()))
 }
 
-fn check_embedded_target(os: &str, arch: &str, release: &str) -> io::Result<()> {
-    if os == "QNX"
-        && matches!(arch, "aarch64le" | "aarch64" | "arm64")
-        && release.split('.').next() == Some("7")
-    {
-        return Ok(());
+/// Map a remote `uname` triple (os, arch, release) to an embedded write
+/// head artifact name. Pure function; see EMBEDDED_WHS for the artifacts.
+fn wh_name_for(os: &str, arch: &str, release: &str) -> Option<&'static str> {
+    match os {
+        "QNX"
+            if matches!(arch, "aarch64" | "aarch64le" | "arm64")
+                && release.split('.').next() == Some("7") =>
+        {
+            Some("flswh-aarch64-qnx7")
+        }
+        "Linux" => match arch {
+            "aarch64" | "aarch64_be" | "arm64" => Some("flswh-aarch64-linux"),
+            "arm" | "armhf" | "armv7l" | "armv6l" => Some("flswh-arm-linux"),
+            "x86_64" | "amd64" => Some("flswh-x86_64-linux"),
+            _ => None,
+        },
+        "Darwin" => match arch {
+            "aarch64" | "arm64" => Some("flswh-aarch64-darwin"),
+            "x86_64" => Some("flswh-x86_64-darwin"),
+            _ => None,
+        },
+        _ => None,
     }
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!("Embedded write head requires aarch64 QNX 7; remote is {os} {arch} {release}. Pass --wh-bin built for this target"),
-    ))
+}
+
+/// Select the embedded write head for a remote platform. Errors (rather
+/// than guessing) when the platform is unknown or its artifact was not
+/// embedded at build time.
+fn select_embedded_wh(os: &str, arch: &str, release: &str) -> io::Result<&'static [u8]> {
+    let name = wh_name_for(os, arch, release).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "No embedded write head for {os} {arch} {release}. \
+                 Pass --wh-bin built for this target"
+            ),
+        )
+    })?;
+    let (_, binary) = EMBEDDED_WHS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .expect("wh_name_for and EMBEDDED_WHS must agree");
+    if binary.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{name} was not embedded. Build the write heads \
+                 (`make remote-wh` for QNX, `make linux` for Linux) or pass --wh-bin"
+            ),
+        ));
+    }
+    Ok(binary)
 }
 
 fn upload_wh(
@@ -708,16 +776,12 @@ impl SshBlockWriter {
                     "SSH write buffer size overflow",
                 )
             })?;
-        let binary = match &options.wh_bin {
-            Some(path) => std::fs::read(path)?,
-            None => EMBEDDED_WH.to_vec(),
+        // A --wh-bin write head is resolved up front; the embedded one is
+        // selected for the remote platform after target detection below.
+        let explicit_wh = match &options.wh_bin {
+            Some(path) => Some(std::fs::read(path)?),
+            None => None,
         };
-        if binary.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "No embedded write head: build it with make remote-wh or pass --wh-bin",
-            ));
-        }
         let options = options.clone();
         let (writer_tx, mut writer_rx) = mpsc::channel((options.write_buffer_size_mb / 8).max(1));
         let writer_error = Arc::new(Mutex::new(None));
@@ -725,8 +789,15 @@ impl SshBlockWriter {
         let writer_handle = tokio::task::spawn_blocking(move || {
             let result = (|| {
                 let (os, arch, release) = detect_target(&host, port, &options)?;
-                if options.wh_bin.is_none() {
-                    check_embedded_target(&os, &arch, &release)?;
+                let binary = match explicit_wh {
+                    Some(binary) => binary,
+                    None => select_embedded_wh(&os, &arch, &release)?.to_vec(),
+                };
+                if binary.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Write head binary is empty",
+                    ));
                 }
                 if options.debug {
                     eprintln!("[DEBUG] Remote platform: {os} {arch} {release}");
@@ -797,6 +868,50 @@ mod tests {
     use super::*;
     use std::io::{Cursor, Seek};
     use std::sync::OnceLock;
+
+    #[test]
+    fn wh_name_for_maps_remote_platforms() {
+        // QNX 7 aarch64 (the original embedded target)
+        assert_eq!(
+            wh_name_for("QNX", "aarch64", "7.0"),
+            Some("flswh-aarch64-qnx7")
+        );
+        assert_eq!(
+            wh_name_for("QNX", "aarch64le", "7.1"),
+            Some("flswh-aarch64-qnx7")
+        );
+        assert_eq!(wh_name_for("QNX", "x86_64", "7.0"), None);
+        assert_eq!(
+            wh_name_for("QNX", "aarch64", "7.1-beta"),
+            Some("flswh-aarch64-qnx7")
+        );
+        // Linux
+        assert_eq!(
+            wh_name_for("Linux", "aarch64", "6.6.0"),
+            Some("flswh-aarch64-linux")
+        );
+        assert_eq!(
+            wh_name_for("Linux", "armv7l", "6.1.0"),
+            Some("flswh-arm-linux")
+        );
+        assert_eq!(
+            wh_name_for("Linux", "x86_64", "6.8.0"),
+            Some("flswh-x86_64-linux")
+        );
+        assert_eq!(wh_name_for("Linux", "riscv64", "6.6.0"), None);
+        // macOS (artifacts only exist when built natively on a mac host)
+        assert_eq!(
+            wh_name_for("Darwin", "aarch64", "24.0"),
+            Some("flswh-aarch64-darwin")
+        );
+        assert_eq!(
+            wh_name_for("Darwin", "x86_64", "23.0"),
+            Some("flswh-x86_64-darwin")
+        );
+        // everything else: no embedded write head
+        assert_eq!(wh_name_for("FreeBSD", "aarch64", "14.0"), None);
+        assert_eq!(wh_name_for("Plan9", "amd64", "plan9"), None);
+    }
 
     fn native_binary() -> &'static std::path::Path {
         static BUILD: OnceLock<tempfile::TempDir> = OnceLock::new();
@@ -953,17 +1068,17 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, path.as_bytes());
-        assert!(check_embedded_target("QNX", "aarch64le", "7.1.0").is_ok());
+        assert_eq!(
+            wh_name_for("QNX", "aarch64le", "7.1.0"),
+            Some("flswh-aarch64-qnx7")
+        );
         for (os, arch, release) in [
-            ("Linux", "aarch64", "6.1.0"),
-            ("Darwin", "arm64", "25.0.0"),
             ("QNX", "x86_64", "7.1.0"),
             ("QNX", "aarch64le", "8.0.0"),
+            ("Linux", "riscv64", "6.1.0"),
+            ("FreeBSD", "aarch64", "14.0"),
         ] {
-            assert_eq!(
-                check_embedded_target(os, arch, release).unwrap_err().kind(),
-                io::ErrorKind::Unsupported
-            );
+            assert_eq!(wh_name_for(os, arch, release), None);
         }
     }
 

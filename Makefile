@@ -1,6 +1,6 @@
 # Makefile for fls - ARM64 static builds
 
-.PHONY: all build clean test arm64-static remote-wh remote-wh-native lint fmt clippy check help
+.PHONY: all build clean test arm64-static remote-wh remote-wh-native remote-wh-linux lint fmt clippy check help
 
 # Default target
 all: build
@@ -31,6 +31,10 @@ remote-wh:
 # Build the remote write head for the host (native)
 remote-wh-native:
 	$(MAKE) -C remote native
+
+# Build the remote write heads for Linux targets (aarch64 + 32-bit arm)
+remote-wh-linux:
+	$(MAKE) -C remote linux
 
 # Run tests
 test:
@@ -83,6 +87,7 @@ help:
 	@echo "  all-targets              - Build for native + ARM64 static"
 	@echo "  remote-wh                - Build the remote write head for QNX aarch64"
 	@echo "  remote-wh-native         - Build the remote write head for the host"
+	@echo "  remote-wh-linux          - Build the remote write heads for Linux (aarch64, arm)"
 	@echo ""
 	@echo "Testing and Quality:"
 	@echo "  test                     - Run tests"
