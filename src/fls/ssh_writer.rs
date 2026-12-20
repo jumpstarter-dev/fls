@@ -268,9 +268,7 @@ fn wh_name_for(os: &str, arch: &str, release: &str) -> Option<&'static str> {
         }
         "Linux" => match arch {
             "aarch64" | "aarch64_be" | "arm64" => Some("flswh-aarch64-linux"),
-            "arm" | "armhf" | "armv7l" | "armv6l" => {
-                Some("flswh-arm-linux")
-            }
+            "arm" | "armhf" | "armv7l" | "armv6l" => Some("flswh-arm-linux"),
             "x86_64" | "amd64" => Some("flswh-x86_64-linux"),
             _ => None,
         },
