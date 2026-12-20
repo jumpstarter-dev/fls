@@ -66,6 +66,12 @@ case "$1" in
       exit 255
     fi
     printf '%s\n' Linux x86_64 6.1.0 ;;
+  *FLS_MOUNTINFO*)
+    echo mounts >> "$SSH_LOG"
+    # the target device is resolved but nothing on it is mounted; /tmp is tmpfs
+    printf '%s\n' 'DEV 254:0' FLS_MOUNTINFO \
+      '16 1 179:2 / / rw,relatime - ext4 /dev/root rw' \
+      '18 16 0:21 / /tmp rw,relatime - tmpfs tmpfs rw' ;;
   PATH=*) cat > "$WH_UPLOAD" && chmod +x "$WH_UPLOAD" ;;
   /tmp/fls-wh\ *) command=${1#/tmp/fls-wh}; exec sh -c "\"$WH_UPLOAD\"$command" ;;
   *) exit 43 ;;
@@ -252,32 +258,33 @@ exec "$@"
             );
         }
         let log = std::fs::read_to_string(log).unwrap();
-        assert_eq!(log.matches("compression").count(), 3);
+        assert_eq!(log.matches("compression").count(), 4);
         assert_eq!(
             log.matches("port").count(),
-            if auth == "config-port" { 0 } else { 3 }
+            if auth == "config-port" { 0 } else { 4 }
         );
         assert_eq!(log.matches("probe").count(), 1);
+        assert_eq!(log.matches("mounts").count(), 1);
         assert_eq!(
             log.matches("strict").count(),
-            if auth.starts_with("strict-") { 3 } else { 0 }
+            if auth.starts_with("strict-") { 4 } else { 0 }
         );
         assert_eq!(
             log.matches("unchecked").count(),
-            if auth.starts_with("strict-") { 0 } else { 3 }
+            if auth.starts_with("strict-") { 0 } else { 4 }
         );
         assert_eq!(
             log.matches("batch").count(),
             if matches!(auth, "file" | "env" | "strict-file" | "strict-env") {
                 0
             } else {
-                3
+                4
             }
         );
         assert_eq!(
             log.matches("file").count(),
             if matches!(auth, "file" | "strict-file") {
-                3
+                4
             } else {
                 0
             }
@@ -285,7 +292,7 @@ exec "$@"
         assert_eq!(
             log.matches("env").count(),
             if matches!(auth, "env" | "strict-env") {
-                3
+                4
             } else {
                 0
             }

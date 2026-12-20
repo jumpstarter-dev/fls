@@ -86,6 +86,39 @@ arm (hard-float) and x86_64. A macOS write head can be built natively
 (`make native` on a Mac host) and is embedded when present. Other platforms
 require `--wh-bin` with a compatible write head.
 
+#### Mounted filesystems and self-flashing
+
+Before uploading, `fls` also lists the filesystems mounted from the target
+device (Linux: `/proc/self/mountinfo`, matched by device number so `/dev/root`
+is recognized; QNX: `mount`, matching `<device>t*` partitions). If any may be
+writable, it refuses to flash:
+
+- `--remount-ro` remounts them read-only first (`mount -o remount,ro` /
+  `mount -ur`). On Linux the result is re-checked. The remount fails if a
+  process has a file open for writing there; stop it and retry.
+- `--reboot` reboots the target after a successful flash. On Linux the write
+  head does it (raw `sync` + `reboot` system calls) once the client has
+  received `DONE`: it is already running from RAM, while any new process would
+  be loaded from the replaced filesystem. On QNX a shell session opened before
+  the flash runs `shutdown -f`. If the flash fails, nothing reboots.
+- `--force` flashes anyway.
+
+On Linux, mounted partitions of the target device are also passed to the
+write head as `--ro <partition>`. It sets the kernel's read-only flag on each
+(`BLKROSET`) before writing, so the running kernel can't write its cached view
+of the old filesystem over the new image: ext4, for example, records errors in
+the superblock even when mounted read-only. The flash goes through the whole
+device, which stays writable.
+
+To replace the running system (for example the root filesystem on an SD card):
+
+```bash
+fls from image.img --remount-ro --reboot ssh://root@board/dev/mmcblk0
+```
+
+Without `--reboot`, power-cycle the target after such a flash; don't remount
+its filesystems read-write or drop its caches.
+
 Remote zero fills use ZERO rather than transferring their contents. Adjacent
 DATA writes are coalesced into frames of up to 8 MiB, flushing before SEEK,
 FILL, and final SYNC so sparse-image fragments do not each require an ACK.

@@ -25,6 +25,12 @@ pub struct FlashOptions {
     pub ssh_compress: bool,
     pub strict_ssh_host_key_checking: bool,
     pub wh_bin: Option<String>,
+    /// SSH targets: remount filesystems on the target device read-only first.
+    pub remount_ro: bool,
+    /// SSH targets: flash even if filesystems on the target device are writable.
+    pub force: bool,
+    /// SSH targets: reboot the remote after a successful flash.
+    pub reboot: bool,
 }
 
 impl Default for FlashOptions {
@@ -45,6 +51,9 @@ impl Default for FlashOptions {
             ssh_compress: false,
             strict_ssh_host_key_checking: false,
             wh_bin: None,
+            remount_ro: false,
+            force: false,
+            reboot: false,
         }
     }
 }

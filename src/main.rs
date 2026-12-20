@@ -85,9 +85,18 @@ enum Commands {
         /// Require verified SSH host keys (default: skip host-key checks)
         #[arg(long)]
         strict_ssh_host_key_checking: bool,
-        /// Write-head binary to upload (default: embedded aarch64-qnx7)
+        /// Write-head binary to upload (default: embedded head for the remote platform)
         #[arg(long, env = "FLS_WH_BIN")]
         wh_bin: Option<String>,
+        /// SSH targets: remount filesystems on the target device read-only before flashing
+        #[arg(long)]
+        remount_ro: bool,
+        /// SSH targets: flash even if filesystems on the target device are mounted read-write
+        #[arg(long)]
+        force: bool,
+        /// SSH targets: reboot the remote after a successful flash
+        #[arg(long)]
+        reboot: bool,
         /// Registry username for OCI authentication
         #[arg(short = 'u', long, env = "FLS_REGISTRY_USERNAME")]
         username: Option<String>,
@@ -165,6 +174,9 @@ async fn main() {
             ssh_compress,
             strict_ssh_host_key_checking,
             wh_bin,
+            remount_ro,
+            force,
+            reboot,
         } => {
             // Detect source scheme to determine handler
             let is_oci = source.starts_with("oci://");
@@ -222,6 +234,9 @@ async fn main() {
                         ssh_compress,
                         strict_ssh_host_key_checking,
                         wh_bin,
+                        remount_ro,
+                        force,
+                        reboot,
                     },
                     username,
                     password,
@@ -310,6 +325,9 @@ async fn main() {
                         ssh_compress,
                         strict_ssh_host_key_checking,
                         wh_bin,
+                        remount_ro,
+                        force,
+                        reboot,
                     },
                     max_retries,
                     retry_delay_secs: retry_delay,
