@@ -13,17 +13,26 @@
 #include <fcntl.h>
 #include <errno.h>
 
-#ifdef __linux__
+/* Linux-only features (--ro, --reboot). The QNX build may use a Linux-hosted
+ * cross compiler that defines __linux__, so it passes -DFLS_WH_QNX. */
+#if defined(__linux__) && !defined(FLS_WH_QNX)
+#define FLS_WH_LINUX 1
+#endif
+
+#ifdef FLS_WH_LINUX
 #include <sys/ioctl.h>
 #ifndef BLKROSET
 #define BLKROSET _IO(0x12, 93)  /* set a block device's read-only flag (<linux/fs.h>) */
 #endif
 
-/* --reboot uses raw system calls, not libc: libc is mapped from the old root
- * filesystem, and after a self-flash any of its pages that were evicted
- * would be re-read from blocks that now hold the new image. */
+/* --ro and --reboot use raw system calls, not libc: libc is mapped from the
+ * old root filesystem, and after a self-flash any of its pages that were
+ * evicted would be re-read from blocks that now hold the new image. Raw
+ * ioctl also avoids glibc's 64-bit time_t redirect (__ioctl_time64, glibc
+ * >= 2.34), which would break the unversioned stub build. */
 #if defined(__aarch64__)
-#define HAVE_RAW_REBOOT 1
+#define HAVE_RAW_SYSCALL 1
+#define NR_IOCTL 29
 #define NR_SYNC 81
 #define NR_REBOOT 142
 static long raw_syscall3(long nr, long a, long b, long c)
@@ -36,7 +45,8 @@ static long raw_syscall3(long nr, long a, long b, long c)
     return x0;
 }
 #elif defined(__arm__)
-#define HAVE_RAW_REBOOT 1
+#define HAVE_RAW_SYSCALL 1
+#define NR_IOCTL 54
 #define NR_SYNC 36
 #define NR_REBOOT 88
 /* naked: r7 holds the syscall number but may be the Thumb frame pointer */
@@ -53,7 +63,8 @@ __attribute__((naked, noinline)) static long raw_syscall3(long nr, long a, long 
         "bx lr\n\t");
 }
 #elif defined(__x86_64__)
-#define HAVE_RAW_REBOOT 1
+#define HAVE_RAW_SYSCALL 1
+#define NR_IOCTL 16
 #define NR_SYNC 162
 #define NR_REBOOT 169
 static long raw_syscall3(long nr, long a, long b, long c)
@@ -67,6 +78,20 @@ static long raw_syscall3(long nr, long a, long b, long c)
 #define REBOOT_MAGIC1 0xfee1deadL
 #define REBOOT_MAGIC2 672274793L
 #define REBOOT_CMD_RESTART 0x01234567L
+#endif
+
+#ifdef FLS_WH_LINUX
+/* Set or clear a block device's read-only flag. */
+static int set_blk_ro(int fd, int on)
+{
+#ifdef HAVE_RAW_SYSCALL
+    long r = raw_syscall3(NR_IOCTL, fd, (long)BLKROSET, (long)&on);
+    if (r < 0) { errno = (int)-r; return -1; }
+    return 0;
+#else
+    return ioctl(fd, BLKROSET, &on);
+#endif
+}
 #endif
 
 /* macOS has no fdatasync(); fsync() is the equivalent. */
@@ -338,12 +363,11 @@ static int str_eq(const char *a, const char *b)  /* no strcmp: keeps the stub ma
     return *a == *b;
 }
 
-#ifdef __linux__
+#ifdef FLS_WH_LINUX
 static void clear_ro(void)
 {
-    int off = 0;
     for (int i = 0; i < n_ro; i++)
-        ioctl(ro_fd[i], BLKROSET, &off);
+        set_blk_ro(ro_fd[i], 0);
 }
 #endif
 
@@ -353,7 +377,7 @@ int main(int argc, char **argv)
     int want_reboot = 0;
     for (int i = 2; i < argc; i++) {
         if (str_eq(argv[i], "--reboot")) {
-#ifdef HAVE_RAW_REBOOT
+#ifdef HAVE_RAW_SYSCALL
             want_reboot = 1;
             continue;
 #else
@@ -365,10 +389,9 @@ int main(int argc, char **argv)
             err_rec(ERR_NI, 0, 22, 0);
             return 1;
         }
-#ifdef __linux__
-        int on = 1;
+#ifdef FLS_WH_LINUX
         int pfd = open(argv[++i], O_RDONLY);
-        if (pfd < 0 || ioctl(pfd, BLKROSET, &on) < 0) {
+        if (pfd < 0 || set_blk_ro(pfd, 1) < 0) {
             int e = errno;
             clear_ro();
             err_rec(ERR_DEV, 0, (unsigned)e, 0);
@@ -383,7 +406,7 @@ int main(int argc, char **argv)
     int fd = open(argv[1], O_RDWR);
     if (fd < 0) {
         int e = errno;
-#ifdef __linux__
+#ifdef FLS_WH_LINUX
         clear_ro();
 #endif
         err_rec(ERR_DEV, 0, (unsigned)e, 0);
@@ -552,14 +575,14 @@ int main(int argc, char **argv)
         }
     }
 
-#ifdef __linux__
+#ifdef FLS_WH_LINUX
     if (total == 0)
         clear_ro();  /* nothing changed on the device: the old filesystems may write again */
 #endif
     unsigned char dp[8];
     wr_u64(dp, total);
     emit(R_DONE, dp, sizeof dp);
-#ifdef HAVE_RAW_REBOOT
+#ifdef HAVE_RAW_SYSCALL
     if (want_reboot && quit && synced) {
         /* Wait until the client has read DONE and closed stdin. */
         unsigned char c;

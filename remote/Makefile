@@ -28,7 +28,7 @@
 
 CC      := aarch64-elf-gcc
 LD      := ld.lld
-CFLAGS  := -I include
+CFLAGS  := -I include -DFLS_WH_QNX
 LDFLAGS := -dynamic-linker /usr/lib/ldqnx-64.so.2
 STUBDIR := stubs
 
