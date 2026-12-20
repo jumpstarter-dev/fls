@@ -1,10 +1,15 @@
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc as std_mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use super::block_writer::WriterCommand;
 use super::options::FlashOptions;
+use super::remote_mounts::{
+    parse_linux_probe, parse_qnx_mounts, probe_command, reboot_session_command, refusal_message,
+    remount_ro_command, Probe, RemoteMount, TargetOs, REBOOTING, REBOOT_FAILED, REBOOT_READY,
+};
 
 const MAGIC: [u8; 4] = *b"FLSW";
 const PROTO_VER: u8 = 1;
@@ -338,6 +343,243 @@ fn upload_wh(
         )));
     }
     Ok(())
+}
+
+fn run_remote(
+    host: &str,
+    command: &str,
+    port: Option<u16>,
+    options: &FlashOptions,
+) -> io::Result<std::process::Output> {
+    ssh_command(host, command, port, options)
+        .stdin(Stdio::null())
+        .output()
+}
+
+fn probe_mounts(
+    host: &str,
+    port: Option<u16>,
+    options: &FlashOptions,
+    os: TargetOs,
+    device: &str,
+) -> io::Result<Probe> {
+    let output = run_remote(
+        host,
+        &probe_command(os, &shell_quote(device)),
+        port,
+        options,
+    )?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "Listing mounts on the target failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(match os {
+        TargetOs::Linux => parse_linux_probe(&text, REMOTE_WH),
+        TargetOs::Qnx => parse_qnx_mounts(&text, device),
+    })
+}
+
+/// Make sure no filesystem on the target device can write while (or after)
+/// it is overwritten: refuse, remount read-only (--remount-ro), or warn
+/// (--force).
+fn prepare_target_mounts(
+    host: &str,
+    port: Option<u16>,
+    options: &FlashOptions,
+    os: &str,
+    device: &str,
+) -> io::Result<()> {
+    let Some(kind) = TargetOs::from_uname(os) else {
+        if options.remount_ro || options.reboot {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("--remount-ro and --reboot are not supported on {os} targets"),
+            ));
+        }
+        if options.debug {
+            eprintln!("[DEBUG] Mounted-filesystem check not supported on {os}; skipped");
+        }
+        return Ok(());
+    };
+    let probe = probe_mounts(host, port, options, kind, device)?;
+    if !probe.resolved {
+        eprintln!(
+            "Warning: could not resolve {device} on the target; skipping the mounted-filesystem check"
+        );
+        return Ok(());
+    }
+    if probe.upload_dir_on_device {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{REMOTE_WH} is on {device}, the device being flashed; the write head \
+                 must run from another filesystem (e.g. a tmpfs /tmp)"
+            ),
+        ));
+    }
+    if options.debug {
+        for mount in &probe.mounts {
+            eprintln!(
+                "[DEBUG] Target filesystem: {} on {} (read-only: {:?})",
+                mount.source, mount.mountpoint, mount.read_only
+            );
+        }
+    }
+    let writable: Vec<&RemoteMount> = probe
+        .mounts
+        .iter()
+        .filter(|mount| mount.may_be_writable())
+        .collect();
+    if writable.is_empty() {
+        return Ok(());
+    }
+    if !options.remount_ro {
+        if options.force {
+            eprintln!(
+                "Warning: flashing {device} while filesystems on it may be writable (--force):"
+            );
+            for mount in &writable {
+                eprintln!("  {} on {}", mount.source, mount.mountpoint);
+            }
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            refusal_message(device, &writable),
+        ));
+    }
+    let command = remount_ro_command(kind, &probe.mounts, shell_quote);
+    if options.debug {
+        eprintln!("[DEBUG] Remount: {command}");
+    }
+    let output = run_remote(host, &command, port, options)?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "Remounting read-only failed: {}\nA process probably has a file open for \
+             writing on it; stop it (e.g. syslogd) and retry.",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    // Linux reports the result; QNX doesn't, so its exit status is trusted.
+    if kind == TargetOs::Linux {
+        let after = probe_mounts(host, port, options, kind, device)?;
+        let still: Vec<&RemoteMount> = after
+            .mounts
+            .iter()
+            .filter(|mount| mount.may_be_writable())
+            .collect();
+        if !still.is_empty() {
+            return Err(io::Error::other(format!(
+                "Still writable after remount: {}",
+                still
+                    .iter()
+                    .map(|m| m.mountpoint.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
+    for mount in &writable {
+        eprintln!(
+            "Remounted read-only: {} ({})",
+            mount.mountpoint, mount.source
+        );
+    }
+    Ok(())
+}
+
+/// SSH session opened before the flash that reboots the target on request.
+/// Dropping it without `trigger` closes stdin, so the target doesn't reboot.
+struct RebootSession {
+    child: Child,
+    input: Option<ChildStdin>,
+    lines: std_mpsc::Receiver<String>,
+}
+
+impl RebootSession {
+    fn open(
+        host: &str,
+        port: Option<u16>,
+        options: &FlashOptions,
+        os: TargetOs,
+    ) -> io::Result<Self> {
+        let mut child = ssh_command(host, &reboot_session_command(os), port, options)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let input = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = std_mpsc::channel();
+        std::thread::Builder::new()
+            .name("fls-ssh-reboot".into())
+            .spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        let session = Self {
+            child,
+            input,
+            lines,
+        };
+        match session.lines.recv_timeout(Duration::from_secs(60)) {
+            Ok(line) if line.trim() == REBOOT_READY => Ok(session),
+            Ok(line) => Err(io::Error::other(format!(
+                "Unexpected output from the reboot session: {line}"
+            ))),
+            Err(_) => Err(io::Error::other(
+                "Could not open the reboot control session over SSH",
+            )),
+        }
+    }
+
+    fn trigger(mut self) -> io::Result<()> {
+        let mut input = self
+            .input
+            .take()
+            .ok_or_else(|| io::Error::other("Reboot session already closed"))?;
+        input.write_all(b"reboot\n")?;
+        drop(input);
+        let mut confirmed = false;
+        // After the confirmation, keep listening briefly for a failure report;
+        // the connection normally just drops as the target goes down.
+        let mut deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(remaining) {
+                Ok(line) if line.starts_with(REBOOT_FAILED) => {
+                    return Err(io::Error::other(format!(
+                        "Reboot command failed on the target ({line})"
+                    )));
+                }
+                Ok(line) if line.trim() == REBOOTING => {
+                    confirmed = true;
+                    deadline = Instant::now() + Duration::from_secs(10);
+                }
+                Ok(_) => {}
+                Err(_) if confirmed => return Ok(()),
+                Err(_) => {
+                    return Err(io::Error::other("The target did not confirm the reboot"));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RebootSession {
+    fn drop(&mut self) {
+        self.input.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 fn read_response<R: Read>(output: &mut FrameReader<R>) -> io::Result<(u8, Vec<u8>)> {
@@ -802,6 +1044,14 @@ impl SshBlockWriter {
                 if options.debug {
                     eprintln!("[DEBUG] Remote platform: {os} {arch} {release}");
                 }
+                prepare_target_mounts(&host, port, &options, &os, &device)?;
+                // Opened before the flash: logging in afterwards can fail.
+                let reboot = match TargetOs::from_uname(&os) {
+                    Some(kind) if options.reboot => {
+                        Some(RebootSession::open(&host, port, &options, kind)?)
+                    }
+                    _ => None,
+                };
                 upload_wh(&host, &binary, port, &options)?;
                 let remote_command = format!("{REMOTE_WH} {}", shell_quote(&device));
                 let child = ssh_command(&host, &remote_command, port, &options)
@@ -821,7 +1071,17 @@ impl SshBlockWriter {
                         WriterCommand::Fill { pattern, bytes } => session.fill(pattern, bytes)?,
                     }
                 }
-                session.finish()
+                let written = session.finish()?;
+                if let Some(reboot) = reboot {
+                    match reboot.trigger() {
+                        Ok(()) => eprintln!("Target is rebooting"),
+                        Err(error) => eprintln!(
+                            "Warning: flash completed, but the reboot failed: {error}. \
+                             Power-cycle the target; do not remount its filesystems read-write."
+                        ),
+                    }
+                }
+                Ok(written)
             })();
             if let Err(ref error) = result {
                 *error_state.lock().unwrap() =

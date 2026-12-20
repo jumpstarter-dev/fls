@@ -86,6 +86,31 @@ arm (hard-float) and x86_64. A macOS write head can be built natively
 (`make native` on a Mac host) and is embedded when present. Other platforms
 require `--wh-bin` with a compatible write head.
 
+#### Mounted filesystems and self-flashing
+
+Before uploading, `fls` also lists the filesystems mounted from the target
+device (Linux: `/proc/self/mountinfo`, matched by device number so `/dev/root`
+is recognized; QNX: `mount`, matching `<device>t*` partitions). If any may be
+writable, it refuses to flash:
+
+- `--remount-ro` remounts them read-only first (`mount -o remount,ro` /
+  `mount -ur`). On Linux the result is re-checked. The remount fails if a
+  process has a file open for writing there; stop it and retry.
+- `--reboot` reboots the target after a successful flash (`reboot -f` /
+  `shutdown -f`). The command runs in an SSH session opened *before* the flash,
+  because logging in afterwards can fail: the running system still caches the
+  old filesystem. If the flash fails, the session closes without rebooting.
+- `--force` flashes anyway.
+
+To replace the running system (for example the root filesystem on an SD card):
+
+```bash
+fls from image.img --remount-ro --reboot ssh://root@board/dev/mmcblk0
+```
+
+After such a flash, don't remount the target's filesystems read-write or drop
+its caches; reboot (or power-cycle) straight away.
+
 Remote zero fills use ZERO rather than transferring their contents. Adjacent
 DATA writes are coalesced into frames of up to 8 MiB, flushing before SEEK,
 FILL, and final SYNC so sparse-image fragments do not each require an ACK.

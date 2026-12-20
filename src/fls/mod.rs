@@ -16,6 +16,7 @@ mod memory;
 pub mod oci;
 mod options;
 mod progress;
+mod remote_mounts;
 mod simg;
 mod ssh_writer;
 mod stream_utils;
