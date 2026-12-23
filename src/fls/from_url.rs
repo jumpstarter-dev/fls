@@ -1,6 +1,6 @@
-use futures_util::stream::BoxStream;
 use futures_util::{stream, StreamExt};
 use std::io;
+use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -17,7 +17,7 @@ use crate::fls::decompress::{
 use crate::fls::download_error::DownloadError;
 use crate::fls::error_handling::process_error_messages;
 use crate::fls::format_detector::{DetectionResult, FileFormat, FormatDetector};
-use crate::fls::http::{setup_http_client, start_download};
+use crate::fls::http::{open_download, setup_http_client, InputStream};
 use crate::fls::options::{BlockFlashOptions, HttpClientOptions};
 use crate::fls::progress::ProgressTracker;
 use crate::fls::simg::{SparseParser, WriteCommand};
@@ -196,10 +196,7 @@ fn local_source_path(source: &str) -> Result<Option<PathBuf>, io::Error> {
 /// Stream a local source file in bounded 64 KiB reads.
 ///
 /// A read error terminates the stream with that error; it is not retried.
-fn local_file_stream(
-    file: tokio::fs::File,
-    path: PathBuf,
-) -> BoxStream<'static, Result<bytes::Bytes, DownloadError>> {
+fn local_file_stream(file: tokio::fs::File, path: PathBuf) -> InputStream {
     stream::try_unfold((file, path), |(mut file, path)| async move {
         let mut buffer = vec![0u8; 64 * 1024];
         let n = file.read(&mut buffer).await.map_err(|error| {
@@ -278,6 +275,7 @@ enum SourceFeed {
         client: reqwest::Client,
         source: String,
         headers: Vec<(String, String)>,
+        connections: NonZeroUsize,
         max_retries: usize,
         retry_delay_secs: u64,
         debug: bool,
@@ -286,8 +284,6 @@ enum SourceFeed {
         content_length: Option<u64>,
     },
 }
-
-type InputStream = BoxStream<'static, Result<bytes::Bytes, DownloadError>>;
 
 impl SourceFeed {
     /// Return the next chunk, or `None` at end of input.
@@ -309,6 +305,7 @@ impl SourceFeed {
                 client,
                 source,
                 headers,
+                connections,
                 max_retries,
                 retry_delay_secs,
                 debug,
@@ -318,20 +315,19 @@ impl SourceFeed {
             } => loop {
                 // Ensure a live connection, retrying on start/resume failure.
                 if stream.is_none() {
-                    let resume_from = (bytes_received > 0).then_some(bytes_received);
-                    match start_download(source, client, resume_from, headers, *debug).await {
-                        Ok(response) => {
-                            *content_length = if let Some(offset) = resume_from {
-                                response.content_length().map(|len| len + offset)
-                            } else {
-                                response.content_length()
-                            };
-                            *stream = Some(
-                                response
-                                    .bytes_stream()
-                                    .map(|result| result.map_err(DownloadError::from_reqwest))
-                                    .boxed(),
-                            );
+                    let opened = open_download(
+                        source,
+                        client,
+                        bytes_received,
+                        headers,
+                        *connections,
+                        *debug,
+                    )
+                    .await;
+                    match opened {
+                        Ok(download) => {
+                            *content_length = download.total;
+                            *stream = Some(download.stream);
                         }
                         Err(e) => {
                             if !Self::retry(
@@ -355,7 +351,11 @@ impl SourceFeed {
                     .await
                 {
                     Ok(Some(Ok(chunk))) => {
-                        *retry_count = 0; // Reset retry count on successful read
+                        // Reset retry count on progress. Data skipped after a resume
+                        // without range support arrives as empty chunks.
+                        if !chunk.is_empty() {
+                            *retry_count = 0;
+                        }
                         return Ok(Some(chunk));
                     }
                     Ok(None) => return Ok(None), // Stream ended successfully
@@ -470,6 +470,7 @@ pub async fn flash_from(
                 client,
                 source: source.to_string(),
                 headers: options.headers.clone(),
+                connections: options.connections,
                 max_retries: options.max_retries,
                 retry_delay_secs: options.retry_delay_secs,
                 debug: options.common.debug,

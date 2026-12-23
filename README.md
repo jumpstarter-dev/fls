@@ -238,6 +238,7 @@ fls from [OPTIONS] <SOURCE> <DEVICE>
 - `--cacert <CACERT>` - Path to CA certificate PEM file for TLS validation
 - `--buffer-size <SIZE>` - Buffer size in MB for input buffering (default: 128)
 - `--write-buffer-size <SIZE>` - Write queue and remote unacknowledged DATA limit (default: 128 MiB)
+- `--connections <N>` - Parallel connections for HTTP/HTTPS downloads, each fetching 8 MB ranges (default: 4). Servers without range support get a single request
 - `--max-retries <NUM>` - Maximum number of retry attempts (default: 10)
 - `--retry-delay <SECONDS>` - Delay in seconds between retry attempts (default: 2)
 - `--debug` - Enable debug output

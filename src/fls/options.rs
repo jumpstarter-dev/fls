@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use super::annotation_schema::AnnotationSchema;
@@ -6,6 +7,8 @@ pub const DEFAULT_MAX_RETRIES: usize = 10;
 pub const DEFAULT_RETRY_DELAY_SECS: u64 = 2;
 
 pub const DEFAULT_XZ_MEMLIMIT_MB: u64 = 256;
+
+pub const DEFAULT_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 /// Common options shared between URL and OCI flash operations
 #[derive(Debug, Clone)]
@@ -53,6 +56,8 @@ impl Default for FlashOptions {
 #[derive(Debug, Clone)]
 pub struct BlockFlashOptions {
     pub common: FlashOptions,
+    /// Parallel range requests for the download
+    pub connections: NonZeroUsize,
     pub max_retries: usize,
     pub retry_delay_secs: u64,
     pub headers: Vec<(String, String)>,
@@ -62,6 +67,7 @@ impl Default for BlockFlashOptions {
     fn default() -> Self {
         Self {
             common: FlashOptions::default(),
+            connections: DEFAULT_CONNECTIONS,
             max_retries: DEFAULT_MAX_RETRIES,
             retry_delay_secs: DEFAULT_RETRY_DELAY_SECS,
             headers: Vec::new(),

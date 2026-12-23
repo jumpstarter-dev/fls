@@ -52,6 +52,9 @@ enum Commands {
         /// Maximum number of retry attempts for failed downloads (default: 10)
         #[arg(long, default_value = "10")]
         max_retries: usize,
+        /// Parallel connections for HTTP/HTTPS downloads
+        #[arg(long, default_value_t = fls::DEFAULT_CONNECTIONS)]
+        connections: std::num::NonZeroUsize,
         /// Delay in seconds between retry attempts (default: 2)
         #[arg(long, default_value = "2")]
         retry_delay: u64,
@@ -150,6 +153,7 @@ async fn main() {
             buffer_size,
             write_buffer_size,
             max_retries,
+            connections,
             retry_delay,
             debug,
             o_direct,
@@ -255,6 +259,7 @@ async fn main() {
                         println!("  CA Certificate: {}", cert_path.display());
                     }
                     println!("  Ignore certificates: {}", insecure_tls);
+                    println!("  Connections: {}", connections);
                     println!("  Max retries: {}", max_retries);
                     println!("  Retry delay: {} seconds", retry_delay);
                 }
@@ -311,6 +316,7 @@ async fn main() {
                         strict_ssh_host_key_checking,
                         wh_bin,
                     },
+                    connections,
                     max_retries,
                     retry_delay_secs: retry_delay,
                     headers: parsed_headers,
