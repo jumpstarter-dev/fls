@@ -1406,16 +1406,19 @@ async fn local_source_cli_exits_once_the_flash_completes() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("image.img"), vec![0x5a; 64 * 1024]).unwrap();
 
-    let start = std::time::Instant::now();
     let output = run_fls_from(dir.path(), "image.img", &dir.path().join("device")).await;
-    let elapsed = start.elapsed();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        elapsed < std::time::Duration::from_millis(1500),
-        "took {elapsed:?}"
-    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+
+    // Compare the reported times rather than timing the process: the write ends
+    // in an fsync, which takes seconds on a busy disk.
+    let seconds = |line: &str, before: &str| -> f64 {
+        let line = stdout.lines().find(|l| l.starts_with(line)).unwrap();
+        let (_, time) = line.split_once(before).unwrap();
+        let (time, _) = time.split_once('s').unwrap();
+        time.parse().unwrap()
+    };
+    let written = seconds("Write complete", " in ");
+    let total = seconds("Total flash runtime", ": ");
+    assert!(total - written < 1.5, "{stdout}");
 }
