@@ -17,7 +17,7 @@ use crate::fls::decompress::{
 use crate::fls::download_error::DownloadError;
 use crate::fls::error_handling::process_error_messages;
 use crate::fls::format_detector::{DetectionResult, FileFormat, FormatDetector};
-use crate::fls::http::{open_download, setup_http_client, InputStream};
+use crate::fls::http::{open_download, setup_http_client, FileId, InputStream};
 use crate::fls::options::{BlockFlashOptions, HttpClientOptions};
 use crate::fls::progress::ProgressTracker;
 use crate::fls::simg::{SparseParser, WriteCommand};
@@ -281,7 +281,8 @@ enum SourceFeed {
         debug: bool,
         retry_count: usize,
         stream: Option<InputStream>,
-        content_length: Option<u64>,
+        /// The file being downloaded, once a response has identified it.
+        file: Option<FileId>,
     },
 }
 
@@ -311,7 +312,7 @@ impl SourceFeed {
                 debug,
                 retry_count,
                 stream,
-                content_length,
+                file,
             } => loop {
                 // Ensure a live connection, retrying on start/resume failure.
                 if stream.is_none() {
@@ -319,6 +320,7 @@ impl SourceFeed {
                         source,
                         client,
                         bytes_received,
+                        file.as_ref(),
                         headers,
                         *connections,
                         *debug,
@@ -326,7 +328,7 @@ impl SourceFeed {
                     .await;
                     match opened {
                         Ok(download) => {
-                            *content_length = download.total;
+                            *file = Some(download.file);
                             *stream = Some(download.stream);
                         }
                         Err(e) => {
@@ -383,7 +385,7 @@ impl SourceFeed {
     fn content_length(&self) -> Option<u64> {
         match self {
             SourceFeed::Local { content_length, .. } => *content_length,
-            SourceFeed::Http { content_length, .. } => *content_length,
+            SourceFeed::Http { file, .. } => file.as_ref()?.total,
         }
     }
 
@@ -476,7 +478,7 @@ pub async fn flash_from(
                 debug: options.common.debug,
                 retry_count: 0,
                 stream: None,
-                content_length: None,
+                file: None,
             },
             None,
         )

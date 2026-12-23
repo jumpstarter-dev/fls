@@ -3,7 +3,7 @@ use crate::fls::options::HttpClientOptions;
 use bytes::Bytes;
 use futures_util::stream::BoxStream;
 use futures_util::{future, stream, StreamExt};
-use reqwest::header::{HeaderValue, CONTENT_RANGE, LAST_MODIFIED, RANGE};
+use reqwest::header::{HeaderValue, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -86,8 +86,36 @@ pub(crate) async fn setup_http_client(
 /// An opened download, delivered in file order from the requested offset.
 pub(crate) struct Download {
     pub(crate) stream: InputStream,
+    pub(crate) file: FileId,
+}
+
+/// Identifies the file being downloaded. Responses that disagree must not be
+/// combined, neither across segments nor across a resume.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FileId {
     /// Size of the whole file, if the server reported it.
     pub(crate) total: Option<u64>,
+    etag: Option<HeaderValue>,
+    last_modified: Option<HeaderValue>,
+}
+
+impl FileId {
+    fn of(response: &Response, total: Option<u64>) -> Self {
+        Self {
+            total,
+            etag: response.headers().get(ETAG).cloned(),
+            last_modified: response.headers().get(LAST_MODIFIED).cloned(),
+        }
+    }
+
+    fn check(&self, received: &FileId) -> Result<(), DownloadError> {
+        if self != received {
+            return Err(DownloadError::SourceChanged(format!(
+                "expected {self:?}, got {received:?}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Download `url` from byte `start` to its end over up to `connections`
@@ -95,11 +123,13 @@ pub(crate) struct Download {
 ///
 /// A server that ignores `Range` sends the whole file on one connection; the
 /// first `start` bytes are then dropped. After an error the stream must be
-/// dropped; the caller resumes by opening the download again.
+/// dropped; the caller resumes by opening the download again with the `file` it
+/// has been receiving.
 pub(crate) async fn open_download(
     url: &str,
     client: &Client,
     start: u64,
+    file: Option<&FileId>,
     custom_headers: &[(String, String)],
     connections: NonZeroUsize,
     debug: bool,
@@ -145,27 +175,30 @@ pub(crate) async fn open_download(
     }
 
     let download = if response.status() == StatusCode::PARTIAL_CONTENT {
-        let part = Part::of(&response)?;
-        if part.range.start != start || part.range.end > asked.end {
+        let (range, total) = content_range(&response)?;
+        if range.start != start || range.end > asked.end {
             return Err(DownloadError::Other(format!(
-                "Server returned bytes {:?} instead of {:?}",
-                part.range, asked
+                "Server returned bytes {range:?} instead of {asked:?}"
             )));
         }
+        let file = FileId::of(&response, Some(total));
         Download {
-            total: Some(part.total),
-            stream: segments(request, response, part, connections),
+            stream: segments(request, response, range, total, file.clone(), connections),
+            file,
         }
     } else {
         if start > 0 {
             println!("Warning: Server does not support range requests, skipping received data");
         }
         Download {
-            total: response.content_length(),
+            file: FileId::of(&response, response.content_length()),
             stream: skip_bytes(response, start),
         }
     };
-    if let Some(total) = download.total {
+    if let Some(file) = file {
+        file.check(&download.file)?;
+    }
+    if let Some(total) = download.file.total {
         println!("Content length: {} bytes", total);
     }
     Ok(download)
@@ -188,29 +221,12 @@ async fn request_range(
     Ok(response)
 }
 
-/// What a 206 response covers. `total` and `last_modified` identify the file:
-/// segments of a file that was replaced mid-download must not be mixed.
-#[derive(Clone, Debug, PartialEq)]
-struct Part {
-    range: Range<u64>,
-    total: u64,
-    last_modified: Option<HeaderValue>,
-}
-
-impl Part {
-    fn of(response: &Response) -> Result<Self, DownloadError> {
-        let content_range = response.headers().get(CONTENT_RANGE);
-        let (range, total) = content_range
-            .and_then(|value| parse_content_range(value.to_str().ok()?))
-            .ok_or_else(|| {
-                DownloadError::Other(format!("Unusable Content-Range: {:?}", content_range))
-            })?;
-        Ok(Self {
-            range,
-            total,
-            last_modified: response.headers().get(LAST_MODIFIED).cloned(),
-        })
-    }
+/// The bytes a 206 response covers, and the size of the whole file.
+fn content_range(response: &Response) -> Result<(Range<u64>, u64), DownloadError> {
+    let value = response.headers().get(CONTENT_RANGE);
+    value
+        .and_then(|value| parse_content_range(value.to_str().ok()?))
+        .ok_or_else(|| DownloadError::Other(format!("Unusable Content-Range: {value:?}")))
 }
 
 /// Parse `bytes <first>-<last>/<total>` into a half-open range and the total.
@@ -219,34 +235,32 @@ fn parse_content_range(value: &str) -> Option<(Range<u64>, u64)> {
     let (first, last) = range.split_once('-')?;
     let (first, last): (u64, u64) = (first.parse().ok()?, last.parse().ok()?);
     let total = total.parse().ok()?;
-    (first <= last && last < total).then_some((first..last + 1, total))
+    (first <= last && last < total).then(|| (first..last + 1, total))
 }
 
-/// Stream a file from `part`, whose response is already open, to its end.
+/// Stream a file from `range`, whose response is already open, to its end.
 fn segments(
     request: RequestBuilder,
     first: Response,
-    part: Part,
+    range: Range<u64>,
+    total: u64,
+    file: FileId,
     connections: NonZeroUsize,
 ) -> InputStream {
     // The server may grant less than SEGMENT_SIZE; keep to what it grants.
-    let step = part.range.end - part.range.start;
-    let total = part.total;
-    let mut first = Some(first);
-    let parts = (part.range.start..total)
+    let step = range.end - range.start;
+    let ranges = (range.start..total)
         .step_by(step as usize)
-        .map(move |start| Part {
-            range: start..(start + step).min(total),
-            ..part.clone()
-        });
+        .map(move |start| start..(start + step).min(total));
+    let mut first = Some(first);
     // `buffered` starts a segment when it enters the window and yields them in
     // file order.
-    stream::iter(parts)
-        .map(move |part| {
+    stream::iter(ranges)
+        .map(move |range| {
             let request = request
                 .try_clone()
                 .expect("a GET request without a body can be cloned");
-            future::ready(spawn_segment(request, first.take(), part))
+            future::ready(spawn_segment(request, first.take(), range, file.clone()))
         })
         .buffered(connections.get())
         .flatten()
@@ -256,11 +270,21 @@ fn segments(
 /// Receive one segment in its own task, so its connection stays busy while the
 /// consumer is still on an earlier segment. The channel needs no bound of its
 /// own: it never holds more than the segment.
-fn spawn_segment(request: RequestBuilder, opened: Option<Response>, part: Part) -> InputStream {
+fn spawn_segment(
+    request: RequestBuilder,
+    opened: Option<Response>,
+    range: Range<u64>,
+    file: FileId,
+) -> InputStream {
     let (tx, mut rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        if let Err(e) = receive_segment(&request, opened, &part, &tx).await {
-            // A closed channel means the download was abandoned.
+        // The channel closes when the download is abandoned, which must also
+        // end a segment whose connection has stalled.
+        let result = tokio::select! {
+            result = receive_segment(&request, opened, &range, &file, &tx) => result,
+            _ = tx.closed() => return,
+        };
+        if let Err(e) = result {
             let _ = tx.send(Err(e));
         }
     });
@@ -270,35 +294,35 @@ fn spawn_segment(request: RequestBuilder, opened: Option<Response>, part: Part) 
 async fn receive_segment(
     request: &RequestBuilder,
     opened: Option<Response>,
-    part: &Part,
+    range: &Range<u64>,
+    file: &FileId,
     tx: &mpsc::UnboundedSender<Result<Bytes, DownloadError>>,
 ) -> Result<(), DownloadError> {
     let response = match opened {
         Some(response) => response,
-        None => request_range(request, &part.range).await?,
+        None => request_range(request, range).await?,
     };
-    let received = Part::of(&response)?;
-    if received != *part {
-        return Err(DownloadError::SourceChanged(format!(
-            "expected {part:?}, got {received:?}"
+    let (received, total) = content_range(&response)?;
+    file.check(&FileId::of(&response, Some(total)))?;
+    if received != *range {
+        return Err(DownloadError::Other(format!(
+            "Server returned bytes {received:?} instead of {range:?}"
         )));
     }
-    let mut position = part.range.start;
+    let mut position = range.start;
     let mut body = response.bytes_stream();
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(DownloadError::from_reqwest)?;
         position += chunk.len() as u64;
-        if position > part.range.end {
+        if position > range.end {
             break;
         }
-        if tx.send(Ok(chunk)).is_err() {
-            return Ok(());
-        }
+        // Fails only once the channel is closed, which ends this task.
+        let _ = tx.send(Ok(chunk));
     }
-    if position != part.range.end {
+    if position != range.end {
         return Err(DownloadError::ConnectionError(format!(
-            "bytes {:?} ended at {}",
-            part.range, position
+            "bytes {range:?} ended at {position}"
         )));
     }
     Ok(())
@@ -306,16 +330,23 @@ async fn receive_segment(
 
 /// Stream a whole-file response without its first `skip` bytes. Skipped chunks
 /// are passed on empty, so the consumer's read timeout sees them arrive.
-fn skip_bytes(response: Response, mut skip: u64) -> InputStream {
-    response
-        .bytes_stream()
-        .map(move |chunk| {
-            let mut chunk = chunk.map_err(DownloadError::from_reqwest)?;
-            let skipped = skip.min(chunk.len() as u64);
-            skip -= skipped;
-            Ok(chunk.split_off(skipped as usize))
-        })
-        .boxed()
+fn skip_bytes(response: Response, skip: u64) -> InputStream {
+    let body = response.bytes_stream().boxed();
+    stream::try_unfold((body, skip), |(mut body, skip)| async move {
+        match body.next().await {
+            Some(chunk) => {
+                let mut chunk = chunk.map_err(DownloadError::from_reqwest)?;
+                let skipped = skip.min(chunk.len() as u64);
+                let rest = chunk.split_off(skipped as usize);
+                Ok(Some((rest, (body, skip - skipped))))
+            }
+            None if skip > 0 => Err(DownloadError::ConnectionError(format!(
+                "the file ended {skip} bytes before the resume point"
+            ))),
+            None => Ok(None),
+        }
+    })
+    .boxed()
 }
 
 #[cfg(test)]

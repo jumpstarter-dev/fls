@@ -1423,15 +1423,14 @@ async fn local_source_cli_exits_once_the_flash_completes() {
     assert!(total - written < 1.5, "{stdout}");
 }
 
-type FileResponse = hyper::Response<
-    http_body_util::combinators::BoxBody<hyper::body::Bytes, std::convert::Infallible>,
->;
+type FileResponse =
+    hyper::Response<http_body_util::combinators::BoxBody<hyper::body::Bytes, std::io::Error>>;
 
 /// A body with no size hint: hyper refuses to send one that is known to be
 /// shorter than its Content-Length, which is how these tests drop connections.
 fn unsized_body(
     data: &[u8],
-) -> http_body_util::combinators::BoxBody<hyper::body::Bytes, std::convert::Infallible> {
+) -> http_body_util::combinators::BoxBody<hyper::body::Bytes, std::io::Error> {
     use http_body_util::BodyExt;
     let frame = hyper::body::Frame::data(hyper::body::Bytes::copy_from_slice(data));
     http_body_util::StreamBody::new(futures_util::stream::iter([Ok(frame)])).boxed()
@@ -1492,10 +1491,10 @@ fn partial_content(file: &[u8], range: std::ops::Range<usize>, send: usize) -> F
         .unwrap()
 }
 
-/// Bytes that differ at every segment offset, so misplaced data is caught.
+/// Bytes that never repeat at a segment offset, so misplaced data is caught.
 fn position_dependent_data(len: usize) -> Vec<u8> {
     (0..len as u64)
-        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+        .map(|i| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8)
         .collect()
 }
 
@@ -1583,24 +1582,88 @@ async fn a_server_that_always_drops_at_the_same_point_exhausts_retries() {
     assert!(result.is_err());
 }
 
+/// Segments of a file that was replaced must not be combined, whichever
+/// validator gives it away.
 #[tokio::test]
-async fn a_file_replaced_during_the_download_is_an_error() {
-    let file = position_dependent_data(20 * 1024 * 1024);
-    let address = spawn_file_server(move |number, range| {
-        let mut response = partial_content(&file, range, usize::MAX);
-        let modified = if number == 0 {
-            "Mon, 01 Jan 2024 00:00:00 GMT"
+async fn a_file_replaced_between_segments_is_an_error() {
+    for (header, old, new) in [
+        (
+            "last-modified",
+            "Mon, 01 Jan 2024 00:00:00 GMT",
+            "Tue, 02 Jan 2024 00:00:00 GMT",
+        ),
+        ("etag", "\"old\"", "\"new\""),
+    ] {
+        let file = position_dependent_data(20 * 1024 * 1024);
+        let address = spawn_file_server(move |number, range| {
+            let mut response = partial_content(&file, range, usize::MAX);
+            let value = if number == 0 { old } else { new };
+            response
+                .headers_mut()
+                .insert(header, value.parse().unwrap());
+            response
+        })
+        .await;
+
+        let (result, _) = flash_from_address(address).await;
+        let error = result.unwrap_err();
+        assert!(error.contains("changed on the server"), "{header}: {error}");
+    }
+}
+
+/// The same holds when the file is replaced between a drop and the resume,
+/// with and without range support.
+#[tokio::test]
+async fn a_file_replaced_before_a_resume_is_an_error() {
+    for ranges in [true, false] {
+        let file = position_dependent_data(6 * 1024 * 1024);
+        let address = spawn_file_server(move |number, range| {
+            let send = if number == 0 { 1024 * 1024 } else { usize::MAX };
+            let mut response = if ranges {
+                partial_content(&file, range, send)
+            } else {
+                hyper::Response::builder()
+                    .header("Content-Length", file.len())
+                    .body(unsized_body(&file[..send.min(file.len())]))
+                    .unwrap()
+            };
+            let etag = if number == 0 { "\"old\"" } else { "\"new\"" };
+            response.headers_mut().insert("etag", etag.parse().unwrap());
+            response
+        })
+        .await;
+
+        let (result, _) = flash_from_address(address).await;
+        let error = result.unwrap_err();
+        assert!(error.contains("changed on the server"), "{ranges}: {error}");
+    }
+}
+
+/// Without a Content-Length the size cannot be compared, but a body that ends
+/// before the resume point is still not a completed download.
+#[tokio::test]
+async fn a_whole_file_response_shorter_than_the_resume_point_is_an_error() {
+    let file = position_dependent_data(3 * 1024 * 1024);
+    let address = spawn_file_server(move |number, _range| {
+        let mut response = hyper::Response::new(if number == 0 {
+            use http_body_util::BodyExt;
+            // Data, then a broken connection rather than an end of body.
+            let frames = vec![
+                Ok(hyper::body::Frame::data(
+                    hyper::body::Bytes::copy_from_slice(&file),
+                )),
+                Err(std::io::Error::other("dropped")),
+            ];
+            http_body_util::StreamBody::new(futures_util::stream::iter(frames)).boxed()
         } else {
-            "Tue, 02 Jan 2024 00:00:00 GMT"
-        };
-        response
-            .headers_mut()
-            .insert("last-modified", modified.parse().unwrap());
+            unsized_body(&file[..1024 * 1024])
+        });
+        response.headers_mut().remove("content-length");
         response
     })
     .await;
 
     let (result, _) = flash_from_address(address).await;
     let error = result.unwrap_err();
-    assert!(error.contains("changed on the server"), "{error}");
+    assert!(error.contains("before the resume point"), "{error}");
 }
