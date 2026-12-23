@@ -1,4 +1,4 @@
-FROM rust:1.90-slim
+FROM rust:1.95-slim
 
 # Install cross-compilation tools for ARM64 glibc
 RUN apt-get update && apt-get install -y \
@@ -42,8 +42,11 @@ RUN cargo build --release --target aarch64-unknown-linux-gnu
 RUN rm -rf src target/aarch64-unknown-linux-gnu/release/fls* \
     target/aarch64-unknown-linux-gnu/release/deps/fls*
 
-# Now copy the real source code and Makefile
-COPY Makefile .
+# Now copy the real source code, Makefile and build script. remote/ carries
+# the write head (remote/flswh-aarch64-qnx7) when it has been built; build.rs
+# embeds it, or an empty placeholder when it is missing.
+COPY Makefile build.rs .
+COPY remote remote
 COPY src src
 
 # Build the actual project (dependencies are already cached)
