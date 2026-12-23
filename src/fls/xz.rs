@@ -1,12 +1,13 @@
 //! Parallel decoding of an xz stream that is still arriving.
 //!
-//! An image compressed with several threads consists of independent blocks whose
-//! headers declare their sizes. A splitter thread finds the block boundaries and
-//! gives every block its own decoder thread, which starts on the first bytes
-//! rather than when the whole block is there. The output is reassembled in order.
+//! An xz stream consists of independent blocks. A splitter thread finds their
+//! boundaries and gives every block its own decoder thread, which starts on the
+//! first bytes rather than when the whole block is there. The output is
+//! reassembled in order.
 //!
-//! An image compressed with one thread does not declare block sizes. It cannot be
-//! split, so all of it goes to one decoder thread.
+//! Several blocks are decoded at once if their headers declare their sizes, as
+//! `xz -T0` writes them, because that bounds the memory they take. `xz -T1` writes
+//! a single block without sizes.
 
 use lzma_turbo::crc::crc32;
 use lzma_turbo::xz::block::header_size_from_first_byte;
@@ -20,13 +21,18 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 
 const INPUT_CHUNK: usize = 256 * 1024;
+/// An LZMA2 chunk is a header of up to 6 bytes and up to 64 KiB of data.
+const MAX_LZMA2_CHUNK: usize = 6 + 64 * 1024;
 const OUTPUT_CHUNK: usize = 1024 * 1024;
 /// Chunks buffered on each side of a block that is too large to be held whole.
 const STREAMED_CHUNKS: usize = 4;
 
 /// Decode on the calling thread.
 pub(crate) fn serial_reader<R: Read>(input: R, memlimit: u64) -> XzReader<R> {
-    XzReader::with_options(input, XzOptions::default().with_memory_limit(memlimit))
+    let mut options = XzOptions::default().with_memory_limit(memlimit);
+    // The default of 64 GiB is too small for a disk image in one block.
+    options.max_block_size = u64::MAX;
+    XzReader::with_options(input, options)
 }
 
 /// Decode up to `threads` blocks at once, as far as `memlimit` bytes allow. A block
@@ -195,21 +201,7 @@ impl<R: Read> Splitter<R> {
                 self.input.read_exact(&mut block_header[1..])?;
                 let parsed = BlockHeader::parse(&block_header).map_err(format_error)?;
                 let start = [&header[..], &block_header].concat();
-                match (
-                    parsed.unpadded_size(flags.check.size()),
-                    parsed.uncompressed_size,
-                ) {
-                    (Some(unpadded_size), Some(uncompressed_size)) => {
-                        let record = XzIndexRecord {
-                            unpadded_size,
-                            uncompressed_size,
-                        };
-                        self.decode_block(start, &parsed, record, flags)?;
-                        records.push(record);
-                    }
-                    _ if records.is_empty() => return self.decode_rest(start),
-                    _ => return Err(invalid("xz blocks with and without sizes in one stream")),
-                }
+                records.push(self.decode_block(start, &parsed, flags)?);
             }
 
             // The first byte of the tail has been read as the block header size.
@@ -227,62 +219,85 @@ impl<R: Read> Splitter<R> {
         }
     }
 
-    /// Hand one block to a decoder thread, as an xz file of its own.
+    /// Hand one block to a decoder thread, as an xz file of its own that begins
+    /// with `start`, the headers. Returns the block's index record.
     fn decode_block(
         &mut self,
         start: Vec<u8>,
         header: &BlockHeader,
-        record: XzIndexRecord,
         flags: StreamFlags,
-    ) -> Result<(), Stop> {
-        let packed = record
-            .padded_size()
-            .ok_or_else(|| invalid("xz block size overflows"))?;
-        let dictionary = Lzma2Decoder::capped_window_len(
-            header.chain.dict_prop,
-            record.uncompressed_size.try_into().unwrap_or(u32::MAX),
-        )
-        .map_err(io::Error::from)?;
-        let bytes = packed
-            .saturating_add(record.uncompressed_size)
-            .saturating_add(dictionary as u64);
-        let input = self.spawn_decoder(bytes)?;
+    ) -> Result<XzIndexRecord, Stop> {
+        let input = self.spawn_decoder(block_memory(header, flags)?)?;
         let send = |chunk| input.send(chunk).map_err(|_| Stop::Disconnected);
 
-        send(start)?;
-        let mut left = packed - header.header_size as u64;
-        while left > 0 {
-            let mut chunk = vec![0; left.min(INPUT_CHUNK as u64) as usize];
-            self.input.read_exact(&mut chunk)?;
-            left -= chunk.len() as u64;
-            send(chunk)?;
-        }
-        send(stream_tail(&[record], flags))
-    }
-
-    /// Hand everything that is left to one decoder thread.
-    fn decode_rest(&mut self, start: Vec<u8>) -> Result<(), Stop> {
-        let input = self.spawn_decoder(u64::MAX)?;
         let mut chunk = start;
-        while !chunk.is_empty() {
-            input.send(chunk).map_err(|_| Stop::Disconnected)?;
-            chunk = Vec::with_capacity(INPUT_CHUNK);
-            (&mut self.input)
-                .take(INPUT_CHUNK as u64)
-                .read_to_end(&mut chunk)?;
+        let mut unpadded_size = header.header_size as u64;
+        let mut uncompressed_size = 0;
+        loop {
+            let before = chunk.len();
+            let output = self.copy_lzma2_chunk(&mut chunk)?;
+            unpadded_size += (chunk.len() - before) as u64;
+            let Some(output) = output else { break };
+            uncompressed_size += output;
+            if chunk.len() >= INPUT_CHUNK {
+                let next = Vec::with_capacity(INPUT_CHUNK + MAX_LZMA2_CHUNK);
+                send(std::mem::replace(&mut chunk, next))?;
+            }
         }
-        Ok(())
+        let padding = unpadded_size.next_multiple_of(4) - unpadded_size;
+        let check = flags.check.size();
+        self.copy(padding as usize + check, &mut chunk)?;
+
+        let record = XzIndexRecord {
+            unpadded_size: unpadded_size + check as u64,
+            uncompressed_size,
+        };
+        chunk.extend(stream_tail(&[record], flags));
+        send(chunk)?;
+        Ok(record)
     }
 
-    /// Start a decoder thread once `bytes`, the most it may hold, fit in the budget.
-    fn spawn_decoder(&self, bytes: u64) -> Result<SyncSender<Vec<u8>>, Stop> {
-        let reservation = self.budget.reserve(bytes);
+    /// Append the next LZMA2 chunk to `to`. Returns its uncompressed size, or
+    /// `None` at the end of the block.
+    fn copy_lzma2_chunk(&mut self, to: &mut Vec<u8>) -> io::Result<Option<u64>> {
+        let start = to.len();
+        self.copy(1, to)?;
+        let control = to[start];
+        let header_size = match control {
+            0x01 | 0x02 => 3,
+            0x80..=0xbf => 5,
+            0xc0..=0xff => 6,
+            // The end marker, or an invalid chunk, which the decoder reports.
+            0x00 | 0x03..=0x7f => return Ok(None),
+        };
+        self.copy(header_size - 1, to)?;
+        let size = |at| u16::from_be_bytes([to[start + at], to[start + at + 1]]) as usize + 1;
+        let (packed, output) = if control < 0x80 {
+            (size(1), size(1))
+        } else {
+            (size(3), ((control as usize & 0x1f) << 16) + size(1))
+        };
+        self.copy(packed, to)?;
+        Ok(Some(output as u64))
+    }
+
+    /// Append the next `len` bytes of input to `to`.
+    fn copy(&mut self, len: usize, to: &mut Vec<u8>) -> io::Result<()> {
+        let start = to.len();
+        to.resize(start + len, 0);
+        self.input.read_exact(&mut to[start..])
+    }
+
+    /// Start a decoder thread once the block fits in the budget. `memory` is the
+    /// most it may hold; a block for which that is unknown is decoded alone.
+    fn spawn_decoder(&self, memory: Option<u64>) -> Result<SyncSender<Vec<u8>>, Stop> {
+        let reservation = self.budget.reserve(memory.unwrap_or(u64::MAX));
         let memlimit = self.budget.memlimit;
         // A block that fits must not hold up the splitter or wait for the reader:
         // that would stop the blocks after it.
-        let chunks = |size: usize| match bytes <= memlimit {
-            true => bytes as usize / size + STREAMED_CHUNKS,
-            false => STREAMED_CHUNKS,
+        let chunks = |size: usize| match memory {
+            Some(bytes) if bytes <= memlimit => bytes as usize / size + STREAMED_CHUNKS,
+            _ => STREAMED_CHUNKS,
         };
         let (input_tx, input) = sync_channel(chunks(INPUT_CHUNK));
         let (output_tx, output) = sync_channel(chunks(OUTPUT_CHUNK));
@@ -316,6 +331,25 @@ impl<R: Read> Splitter<R> {
             }
         }
     }
+}
+
+/// The input, output and dictionary of a block, if its header declares the sizes.
+fn block_memory(header: &BlockHeader, flags: StreamFlags) -> io::Result<Option<u64>> {
+    let (Some(input), Some(output)) = (
+        header.unpadded_size(flags.check.size()),
+        header.uncompressed_size,
+    ) else {
+        return Ok(None);
+    };
+    let dictionary = Lzma2Decoder::capped_window_len(
+        header.chain.dict_prop,
+        output.try_into().unwrap_or(u32::MAX),
+    )?;
+    Ok(Some(
+        input
+            .saturating_add(output)
+            .saturating_add(dictionary as u64),
+    ))
 }
 
 fn format_error(kind: lzma_turbo::XzErrorKind) -> io::Error {
@@ -465,6 +499,58 @@ mod tests {
             .is_empty());
     }
 
+    /// A stream with a block with sizes, one without, and one with sizes again.
+    fn compress_mixed(data: &[u8]) -> Vec<u8> {
+        let (a, rest) = data.split_at(data.len() / 3);
+        let (b, c) = rest.split_at(rest.len() / 2);
+        let sized = |data: &[u8]| compress(data, u32::MAX.into(), Check::Crc64);
+        let mut mixed = Vec::new();
+        let mut records = Vec::new();
+        let mut flags = None;
+        for xz in [sized(a), compress_unsized(b), sized(c)] {
+            let blocks = lzma_turbo::xz::block_table(&mut Cursor::new(&xz), MB).unwrap();
+            assert_eq!(blocks.len(), 1);
+            let header: [u8; STREAM_HEADER_SIZE] = xz[..STREAM_HEADER_SIZE].try_into().unwrap();
+            if mixed.is_empty() {
+                mixed.extend(header);
+                flags = Some(StreamHeader::parse(&header).unwrap().flags);
+            }
+            let record = blocks[0].record;
+            let end = STREAM_HEADER_SIZE + record.padded_size().unwrap() as usize;
+            mixed.extend(&xz[STREAM_HEADER_SIZE..end]);
+            records.push(record);
+        }
+        mixed.extend(stream_tail(&records, flags.unwrap()));
+        mixed
+    }
+
+    #[test]
+    fn long_runs_are_decoded() {
+        // LZMA2 chunks of up to 2 MiB, which data that compresses less never has.
+        let data = vec![0; 5_000_001];
+        for xz in [
+            compress(&data, 3_000_000, Check::Crc64),
+            compress_unsized(&data),
+        ] {
+            assert!(decompress(xz, 4, 256 * MB).unwrap() == data);
+        }
+    }
+
+    #[test]
+    fn blocks_with_and_without_sizes_are_decoded() {
+        let data = data(3_000_001);
+        let xz = compress_mixed(&data);
+        // The stream is valid: liblzma decodes it too.
+        let mut reference = Vec::new();
+        liblzma::read::XzDecoder::new(&xz[..])
+            .read_to_end(&mut reference)
+            .unwrap();
+        assert!(reference == data);
+        for memlimit in [256 * MB, 2 * MB, u64::MAX] {
+            assert!(decompress(xz.clone(), 4, memlimit).unwrap() == data);
+        }
+    }
+
     #[test]
     fn concatenated_streams_and_padding_are_decoded() {
         let data = data(2_000_000);
@@ -487,6 +573,7 @@ mod tests {
         for xz in [
             compress(&data, 30_000, Check::Crc64),
             compress_unsized(&data),
+            compress_mixed(&data),
         ] {
             for len in (0..xz.len()).step_by(97).chain(xz.len() - 40..xz.len()) {
                 let result = decompress(xz[..len].to_vec(), 4, 256 * MB);
@@ -498,15 +585,20 @@ mod tests {
     #[test]
     fn corrupt_input_is_an_error() {
         let data = data(100_000);
-        let xz = compress(&data, 30_000, Check::Crc64);
-        // Every byte of the headers, index and footer, and a sample of the data.
-        let positions = (0..64)
-            .chain((64..xz.len() - 64).step_by(97))
-            .chain(xz.len() - 64..xz.len());
-        for at in positions {
-            let mut bad = xz.clone();
-            bad[at] ^= 0x10;
-            assert!(decompress(bad, 4, 256 * MB).is_err(), "byte {at}");
+        for xz in [
+            compress(&data, 30_000, Check::Crc64),
+            compress_unsized(&data),
+            compress_mixed(&data),
+        ] {
+            // Every byte of the headers, index and footer, and a sample of the data.
+            let positions = (0..64)
+                .chain((64..xz.len() - 64).step_by(97))
+                .chain(xz.len() - 64..xz.len());
+            for at in positions {
+                let mut bad = xz.clone();
+                bad[at] ^= 0x10;
+                assert!(decompress(bad, 4, 256 * MB).is_err(), "byte {at}");
+            }
         }
     }
 
