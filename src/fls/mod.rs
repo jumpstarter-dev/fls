@@ -19,6 +19,7 @@ mod progress;
 mod simg;
 mod ssh_writer;
 mod stream_utils;
+mod xz;
 
 // Public re-exports
 pub use fastboot::flash_from_fastboot;

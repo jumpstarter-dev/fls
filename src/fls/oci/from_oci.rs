@@ -485,13 +485,7 @@ async fn stream_blob_to_tar_files(
                         }
                         Compression::Xz => {
                             let mut decoder =
-                                crate::fls::decompress::create_xz_decoder(combined, xz_memlimit_mb)
-                                    .map_err(|e| {
-                                        format!(
-                                            "Failed to create XZ decoder for {}: {}",
-                                            file_name, e
-                                        )
-                                    })?;
+                                crate::fls::decompress::create_xz_decoder(combined, xz_memlimit_mb);
                             std::io::copy(&mut decoder, &mut file).map_err(|e| {
                                 format!("Failed to write {}: {}", output_path.display(), e)
                             })?;
@@ -1913,9 +1907,10 @@ fn extract_tar_stream_impl<R: Read + Send>(
         if debug {
             eprintln!("[DEBUG] Auto-detected XZ compression from magic bytes - decompressing for tar extraction");
         }
-        let xz_decoder = crate::fls::decompress::create_xz_decoder(magic_reader, xz_memlimit_mb)
-            .map_err(|e| format!("Failed to create XZ decoder: {}", e))?;
-        Box::new(xz_decoder)
+        Box::new(crate::fls::decompress::create_xz_decoder(
+            magic_reader,
+            xz_memlimit_mb,
+        ))
     } else {
         if debug {
             eprintln!("[DEBUG] No compression detected, treating as raw tar");

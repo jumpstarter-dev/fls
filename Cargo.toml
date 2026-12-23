@@ -21,9 +21,13 @@ nix = { version = "0.29", features = ["ioctl"] }
 # Enable vendored OpenSSL for cross-compilation to musl targets
 # This ensures OpenSSL builds from source with musl compatibility
 openssl = { version = "0.10", features = ["vendored"] }
-liblzma = { version = "0.4", features = ["parallel"] }
+lzma-turbo = { version = "0.12.4", default-features = false, features = ["std", "asm", "xz", "native-crypto"] }
+# Used by lzma-turbo. Computes the CRC tables it needs instead of carrying them
+# for every CRC variant, which saves the binary about half a megabyte.
+crc-turbo = { version = "1.13", default-features = false, features = ["generated-tables"] }
 
 [dev-dependencies]
+liblzma = { version = "0.4", features = ["parallel"] }
 http-body = "1.0.1"
 wiremock = "0.6"
 tempfile = "3"
@@ -44,9 +48,11 @@ codegen-units = 1
 panic = "abort"
 lto = true
 
-# Inflate is the throughput limit for gzip images, so it is built for speed.
+# Decompression is the throughput limit, so it is built for speed.
 [profile.release.package]
 zlib-rs.opt-level = 3
 libz-rs-sys.opt-level = 3
 flate2.opt-level = 3
 crc32fast.opt-level = 3
+lzma-turbo.opt-level = 3
+crc-turbo.opt-level = 3
