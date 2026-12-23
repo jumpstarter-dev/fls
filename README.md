@@ -239,6 +239,7 @@ fls from [OPTIONS] <SOURCE> <DEVICE>
 - `--buffer-size <SIZE>` - Buffer size in MB for input buffering (default: 128)
 - `--write-buffer-size <SIZE>` - Write queue and remote unacknowledged DATA limit (default: 128 MiB)
 - `--connections <N>` - Parallel connections for HTTP/HTTPS downloads, each fetching 8 MB ranges (default: 4). Servers without range support get a single request
+- `--xz-memlimit <MB>` - Memory for decoding xz blocks in parallel (default: half of the available memory, at least 256). Images made with `xz -T0` decode on every core, about 40 MB per core at `-6` and 310 MB at `-9`; images made with `xz -T1` decode on one
 - `--max-retries <NUM>` - Maximum number of retry attempts (default: 10)
 - `--retry-delay <SECONDS>` - Delay in seconds between retry attempts (default: 2)
 - `--debug` - Enable debug output

@@ -26,8 +26,8 @@ pub use fastboot::flash_from_fastboot;
 pub use from_url::flash_from;
 pub use oci::flash_from_oci;
 pub use options::{
-    BlockFlashOptions, FastbootOptions, FlashOptions, HttpClientOptions, OciOptions,
-    DEFAULT_CONNECTIONS, DEFAULT_MAX_RETRIES, DEFAULT_RETRY_DELAY_SECS,
+    default_xz_memlimit_mb, BlockFlashOptions, FastbootOptions, FlashOptions, HttpClientOptions,
+    OciOptions, DEFAULT_CONNECTIONS, DEFAULT_MAX_RETRIES, DEFAULT_RETRY_DELAY_SECS,
 };
 
 #[cfg(test)]

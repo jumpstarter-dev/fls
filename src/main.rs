@@ -76,9 +76,10 @@ enum Commands {
         /// Show memory statistics in progress display
         #[arg(long)]
         show_memory: bool,
-        /// XZ decompression memory limit in MB (exceeds = single-thread fallback, then error)
-        #[arg(long, default_value = "256")]
-        xz_memlimit: u64,
+        /// XZ decompression memory limit in MB (exceeds = fewer threads, then error)
+        /// [default: half of the available memory, at least 256]
+        #[arg(long)]
+        xz_memlimit: Option<u64>,
         /// SSH password file (uses sshpass -f)
         #[arg(long, env = "FLS_SSH_PASS_FILE")]
         ssh_password_file: Option<String>,
@@ -170,6 +171,8 @@ async fn main() {
             strict_ssh_host_key_checking,
             wh_bin,
         } => {
+            let xz_memlimit = xz_memlimit.unwrap_or_else(fls::default_xz_memlimit_mb);
+
             // Detect source scheme to determine handler
             let is_oci = source.starts_with("oci://");
 

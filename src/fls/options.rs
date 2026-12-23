@@ -2,11 +2,20 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use super::annotation_schema::AnnotationSchema;
+use super::memory::get_memory_stats;
 
 pub const DEFAULT_MAX_RETRIES: usize = 10;
 pub const DEFAULT_RETRY_DELAY_SECS: u64 = 2;
 
-pub const DEFAULT_XZ_MEMLIMIT_MB: u64 = 256;
+const MIN_DEFAULT_XZ_MEMLIMIT_MB: u64 = 256;
+
+/// Half of the available memory: an image compressed with `xz -9` needs about
+/// 250 MB per decoder thread. Platforms that do not report it get the minimum.
+pub fn default_xz_memlimit_mb() -> u64 {
+    get_memory_stats().map_or(MIN_DEFAULT_XZ_MEMLIMIT_MB, |memory| {
+        (memory.system_free_mb as u64 / 2).max(MIN_DEFAULT_XZ_MEMLIMIT_MB)
+    })
+}
 
 pub const DEFAULT_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
@@ -43,7 +52,7 @@ impl Default for FlashOptions {
             progress_interval_secs: 0.5,
             newline_progress: false,
             show_memory: false,
-            xz_memlimit_mb: DEFAULT_XZ_MEMLIMIT_MB,
+            xz_memlimit_mb: default_xz_memlimit_mb(),
             ssh_password_file: None,
             ssh_compress: false,
             strict_ssh_host_key_checking: false,
