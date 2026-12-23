@@ -1,6 +1,7 @@
 use crate::fls::byte_channel::ByteBoundedReceiver;
 use crate::fls::compression::Compression;
 use crate::fls::stream_utils::ChannelReader;
+use crate::fls::xz;
 use bytes::Bytes;
 use std::io::Read;
 use tokio::io::AsyncReadExt;
@@ -11,41 +12,22 @@ pub(crate) fn mb_to_bytes(mb: u64) -> u64 {
     mb.saturating_mul(1024 * 1024)
 }
 
-pub(crate) fn create_xz_decoder<R: Read>(
-    reader: R,
-    memlimit_mb: u64,
-) -> Result<liblzma::read::XzDecoder<R>, String> {
-    let memlimit = mb_to_bytes(memlimit_mb);
-    let stream = liblzma::stream::Stream::new_stream_decoder(memlimit, 0).map_err(|e| {
-        format!(
-            "Failed to create XZ decoder with {}MB limit: {}",
-            memlimit_mb, e
-        )
-    })?;
-    Ok(liblzma::read::XzDecoder::new_stream(reader, stream))
+pub(crate) fn create_xz_decoder<R: Read>(reader: R, memlimit_mb: u64) -> impl Read {
+    xz::serial_reader(reader, mb_to_bytes(memlimit_mb))
 }
 
 pub(crate) fn create_mt_xz_decoder<R: Read + Send + 'static>(
     reader: R,
     xz_memlimit_mb: u64,
 ) -> Result<Box<dyn Read + Send>, String> {
-    let num_threads = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(2);
-    let memlimit = mb_to_bytes(xz_memlimit_mb);
+    let num_threads = std::thread::available_parallelism().map_or(2, |n| n.get());
     eprintln!(
         "XZ decompression: {} threads, memory limit {}MB",
         num_threads, xz_memlimit_mb
     );
-    let stream = liblzma::stream::MtStreamBuilder::new()
-        .threads(num_threads)
-        .memlimit_threading(memlimit)
-        .memlimit_stop(memlimit)
-        .decoder()
-        .map_err(|e| format!("Failed to create MT XZ decoder: {}", e))?;
-    Ok(Box::new(liblzma::read::XzDecoder::new_stream(
-        reader, stream,
-    )))
+    let decoder = xz::parallel_reader(reader, num_threads, mb_to_bytes(xz_memlimit_mb))
+        .map_err(|e| format!("Failed to start XZ decoder: {}", e))?;
+    Ok(Box::new(decoder))
 }
 
 /// Determines the appropriate decompression command based on URL extension

@@ -17,6 +17,8 @@ pub enum DownloadError {
     ConnectionError(String),
     /// Timeout error - retryable
     TimeoutError(String),
+    /// The file on the server is no longer the one being downloaded - non-retryable
+    SourceChanged(String),
     /// Other errors
     Other(String),
 }
@@ -138,6 +140,8 @@ impl DownloadError {
             DownloadError::HttpClientError(_, _) => false,
             // TLS errors are not retryable (need configuration change)
             DownloadError::TlsError(_) => false,
+            // Resuming would mix two versions of the file
+            DownloadError::SourceChanged(_) => false,
             // Everything else is potentially retryable
             DownloadError::HttpServerError(_, _) => true,
             DownloadError::HttpRateLimited(_) => true, // Rate limiting is retryable
@@ -215,6 +219,9 @@ impl DownloadError {
                     "Connection timeout - server did not respond in time ({})",
                     msg
                 )
+            }
+            DownloadError::SourceChanged(msg) => {
+                format!("The file changed on the server during the download ({msg})")
             }
             DownloadError::Other(msg) => msg.clone(),
         }

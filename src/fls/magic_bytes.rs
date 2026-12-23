@@ -143,10 +143,10 @@ fn decompress_gzip_sample(data: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Decompress a sample of XZ data to analyze content type
 fn decompress_xz_sample(data: &[u8]) -> Result<Vec<u8>, String> {
-    use liblzma::read::XzDecoder;
+    use lzma_turbo::xz::XzReader;
     use std::io::Read;
 
-    let mut decoder = XzDecoder::new(data);
+    let mut decoder = XzReader::new(data);
     let mut buffer = vec![0u8; 8192]; // Decompress up to 8KB
 
     match decoder.read(&mut buffer) {

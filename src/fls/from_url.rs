@@ -1,6 +1,6 @@
-use futures_util::stream::BoxStream;
 use futures_util::{stream, StreamExt};
 use std::io;
+use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -17,7 +17,7 @@ use crate::fls::decompress::{
 use crate::fls::download_error::DownloadError;
 use crate::fls::error_handling::process_error_messages;
 use crate::fls::format_detector::{DetectionResult, FileFormat, FormatDetector};
-use crate::fls::http::{setup_http_client, start_download};
+use crate::fls::http::{open_download, setup_http_client, FileId, InputStream};
 use crate::fls::options::{BlockFlashOptions, HttpClientOptions};
 use crate::fls::progress::ProgressTracker;
 use crate::fls::simg::{SparseParser, WriteCommand};
@@ -196,10 +196,7 @@ fn local_source_path(source: &str) -> Result<Option<PathBuf>, io::Error> {
 /// Stream a local source file in bounded 64 KiB reads.
 ///
 /// A read error terminates the stream with that error; it is not retried.
-fn local_file_stream(
-    file: tokio::fs::File,
-    path: PathBuf,
-) -> BoxStream<'static, Result<bytes::Bytes, DownloadError>> {
+fn local_file_stream(file: tokio::fs::File, path: PathBuf) -> InputStream {
     stream::try_unfold((file, path), |(mut file, path)| async move {
         let mut buffer = vec![0u8; 64 * 1024];
         let n = file.read(&mut buffer).await.map_err(|error| {
@@ -278,16 +275,16 @@ enum SourceFeed {
         client: reqwest::Client,
         source: String,
         headers: Vec<(String, String)>,
+        connections: NonZeroUsize,
         max_retries: usize,
         retry_delay_secs: u64,
         debug: bool,
         retry_count: usize,
         stream: Option<InputStream>,
-        content_length: Option<u64>,
+        /// The file being downloaded, once a response has identified it.
+        file: Option<FileId>,
     },
 }
-
-type InputStream = BoxStream<'static, Result<bytes::Bytes, DownloadError>>;
 
 impl SourceFeed {
     /// Return the next chunk, or `None` at end of input.
@@ -309,29 +306,30 @@ impl SourceFeed {
                 client,
                 source,
                 headers,
+                connections,
                 max_retries,
                 retry_delay_secs,
                 debug,
                 retry_count,
                 stream,
-                content_length,
+                file,
             } => loop {
                 // Ensure a live connection, retrying on start/resume failure.
                 if stream.is_none() {
-                    let resume_from = (bytes_received > 0).then_some(bytes_received);
-                    match start_download(source, client, resume_from, headers, *debug).await {
-                        Ok(response) => {
-                            *content_length = if let Some(offset) = resume_from {
-                                response.content_length().map(|len| len + offset)
-                            } else {
-                                response.content_length()
-                            };
-                            *stream = Some(
-                                response
-                                    .bytes_stream()
-                                    .map(|result| result.map_err(DownloadError::from_reqwest))
-                                    .boxed(),
-                            );
+                    let opened = open_download(
+                        source,
+                        client,
+                        bytes_received,
+                        file.as_ref(),
+                        headers,
+                        *connections,
+                        *debug,
+                    )
+                    .await;
+                    match opened {
+                        Ok(download) => {
+                            *file = Some(download.file);
+                            *stream = Some(download.stream);
                         }
                         Err(e) => {
                             if !Self::retry(
@@ -355,7 +353,11 @@ impl SourceFeed {
                     .await
                 {
                     Ok(Some(Ok(chunk))) => {
-                        *retry_count = 0; // Reset retry count on successful read
+                        // Reset retry count on progress. Data skipped after a resume
+                        // without range support arrives as empty chunks.
+                        if !chunk.is_empty() {
+                            *retry_count = 0;
+                        }
                         return Ok(Some(chunk));
                     }
                     Ok(None) => return Ok(None), // Stream ended successfully
@@ -383,7 +385,7 @@ impl SourceFeed {
     fn content_length(&self) -> Option<u64> {
         match self {
             SourceFeed::Local { content_length, .. } => *content_length,
-            SourceFeed::Http { content_length, .. } => *content_length,
+            SourceFeed::Http { file, .. } => file.as_ref()?.total,
         }
     }
 
@@ -470,12 +472,13 @@ pub async fn flash_from(
                 client,
                 source: source.to_string(),
                 headers: options.headers.clone(),
+                connections: options.connections,
                 max_retries: options.max_retries,
                 retry_delay_secs: options.retry_delay_secs,
                 debug: options.common.debug,
                 retry_count: 0,
                 stream: None,
-                content_length: None,
+                file: None,
             },
             None,
         )
@@ -539,10 +542,12 @@ pub async fn flash_from(
     // buffer cannot deadlock it (e.g. the SSH connection breaks mid-flash).
     let (writer_done_tx, mut writer_done_rx) = tokio::sync::watch::channel(false);
 
-    // Spawn background task to read decompressed data and write to block device
-    let error_tx_clone = error_tx.clone();
+    // Spawn background task to read decompressed data and write to block device.
+    // error_tx moves into the task rather than being cloned: the error printer
+    // exits when the last sender drops, and a sender held here kept it alive
+    // until its 2 s shutdown timeout on every run.
     let debug = options.common.debug;
-    let writer_handle = {
+    let mut writer_handle = {
         let writer = block_writer;
         let done_tx = writer_done_tx;
         tokio::spawn(async move {
@@ -574,7 +579,7 @@ pub async fn flash_from(
                                         buffered_data.len()
                                     );
                                 }
-                                write_regular_data(buffered_data, &writer, &error_tx_clone).await?;
+                                write_regular_data(buffered_data, &writer, &error_tx).await?;
                             }
                         }
                         break;
@@ -607,21 +612,21 @@ pub async fn flash_from(
                                 consumed_bytes,
                                 remaining,
                                 &writer,
-                                &error_tx_clone,
+                                &error_tx,
                                 debug,
                             )
                             .await?;
                             format_determined = true;
                         }
                         DetectionResult::Error(msg) => {
-                            let _ = error_tx_clone.send(msg.clone());
+                            let _ = error_tx.send(msg.clone());
                             return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
                         }
                     }
                 } else if let Some(ref mut p) = parser {
-                    process_sparse_data(p, &data, &writer, &error_tx_clone, debug).await?;
+                    process_sparse_data(p, &data, &writer, &error_tx, debug).await?;
                 } else {
-                    write_regular_data(data, &writer, &error_tx_clone).await?;
+                    write_regular_data(data, &writer, &error_tx).await?;
                 }
             }
 
@@ -766,8 +771,9 @@ pub async fn flash_from(
         progress.final_decompress_rate = Some(mb_decompressed / elapsed.as_secs_f64());
     }
 
-    // Wait for writer to complete
-    loop {
+    // Wait for writer to complete; the tick only refreshes progress, so the
+    // writer finishing ends the wait at once.
+    let writer_result = loop {
         // Update progress from channels
         let mut updated = false;
 
@@ -780,17 +786,14 @@ pub async fn flash_from(
             let _ = progress.update_progress(None, update_interval, false);
         }
 
-        // Check if writer is done
-        if writer_handle.is_finished() {
-            break;
+        tokio::select! {
+            result = &mut writer_handle => break result,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
-
-        // Small sleep to avoid busy waiting
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    };
 
     // Get final result from writer
-    match writer_handle.await {
+    match writer_result {
         Ok(Ok(final_bytes)) => progress.bytes_written = final_bytes,
         Ok(Err(e)) => {
             eprintln!();

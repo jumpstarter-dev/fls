@@ -485,13 +485,7 @@ async fn stream_blob_to_tar_files(
                         }
                         Compression::Xz => {
                             let mut decoder =
-                                crate::fls::decompress::create_xz_decoder(combined, xz_memlimit_mb)
-                                    .map_err(|e| {
-                                        format!(
-                                            "Failed to create XZ decoder for {}: {}",
-                                            file_name, e
-                                        )
-                                    })?;
+                                crate::fls::decompress::create_xz_decoder(combined, xz_memlimit_mb);
                             std::io::copy(&mut decoder, &mut file).map_err(|e| {
                                 format!("Failed to write {}: {}", output_path.display(), e)
                             })?;
@@ -1375,8 +1369,8 @@ async fn coordinate_download_and_processing(
         return Err(format!("Decompressor write failed: {}", e).into());
     }
 
-    // Wait for decompressor process
-    loop {
+    // Wait for decompressor process; the tick only refreshes progress.
+    let status = loop {
         while let Ok(byte_count) = params.decompressed_progress_rx.try_recv() {
             progress.bytes_decompressed += byte_count;
         }
@@ -1385,41 +1379,37 @@ async fn coordinate_download_and_processing(
         }
         let _ = progress.update_progress(None, update_interval, false);
 
-        match decompressor.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Err(format!(
-                        "{} failed with status: {:?}",
-                        context.decompressor_name,
-                        status.code()
-                    )
-                    .into());
-                }
-                break;
-            }
-            Ok(None) => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            Err(e) => return Err(e.into()),
+        tokio::select! {
+            status = decompressor.wait() => break status?,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
+    };
+    if !status.success() {
+        return Err(format!(
+            "{} failed with status: {:?}",
+            context.decompressor_name,
+            status.code()
+        )
+        .into());
     }
 
     progress.decompress_duration = Some(progress.start_time.elapsed());
 
-    // Wait for block writer
-    loop {
+    // Wait for block writer; the tick only refreshes progress.
+    let mut writer_handle = handles.writer_handle;
+    let writer_result = loop {
         while let Ok(written_bytes) = params.written_progress_rx.try_recv() {
             progress.bytes_written = written_bytes;
         }
         let _ = progress.update_progress(None, update_interval, false);
 
-        if handles.writer_handle.is_finished() {
-            break;
+        tokio::select! {
+            result = &mut writer_handle => break result,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    };
 
-    match handles.writer_handle.await {
+    match writer_result {
         Ok(Ok(final_bytes)) => {
             progress.bytes_written = final_bytes;
         }
@@ -1635,8 +1625,9 @@ async fn coordinate_raw_disk_download(
         );
     }
 
-    // Wait for the processing pipeline to complete
-    loop {
+    // Wait for the processing pipeline to complete; the tick only refreshes
+    // progress, so the writer finishing ends the wait at once.
+    let writer_result = loop {
         // Update progress from decompression and writes
         while let Ok(byte_count) = params.decompressed_progress_rx.try_recv() {
             progress.bytes_decompressed += byte_count;
@@ -1646,14 +1637,14 @@ async fn coordinate_raw_disk_download(
         }
         let _ = progress.update_progress(Some(layer_size), update_interval, false);
 
-        if params.writer_handle.is_finished() {
-            break;
+        tokio::select! {
+            result = &mut params.writer_handle => break result,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    };
 
     // Get final result
-    match params.writer_handle.await {
+    match writer_result {
         Ok(Ok(final_bytes)) => {
             progress.bytes_written = final_bytes;
             progress.bytes_decompressed = final_bytes;
@@ -1916,9 +1907,10 @@ fn extract_tar_stream_impl<R: Read + Send>(
         if debug {
             eprintln!("[DEBUG] Auto-detected XZ compression from magic bytes - decompressing for tar extraction");
         }
-        let xz_decoder = crate::fls::decompress::create_xz_decoder(magic_reader, xz_memlimit_mb)
-            .map_err(|e| format!("Failed to create XZ decoder: {}", e))?;
-        Box::new(xz_decoder)
+        Box::new(crate::fls::decompress::create_xz_decoder(
+            magic_reader,
+            xz_memlimit_mb,
+        ))
     } else {
         if debug {
             eprintln!("[DEBUG] No compression detected, treating as raw tar");

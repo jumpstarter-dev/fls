@@ -52,6 +52,9 @@ enum Commands {
         /// Maximum number of retry attempts for failed downloads (default: 10)
         #[arg(long, default_value = "10")]
         max_retries: usize,
+        /// Parallel connections for HTTP/HTTPS downloads
+        #[arg(long, default_value_t = fls::DEFAULT_CONNECTIONS)]
+        connections: std::num::NonZeroUsize,
         /// Delay in seconds between retry attempts (default: 2)
         #[arg(long, default_value = "2")]
         retry_delay: u64,
@@ -73,9 +76,10 @@ enum Commands {
         /// Show memory statistics in progress display
         #[arg(long)]
         show_memory: bool,
-        /// XZ decompression memory limit in MB (exceeds = single-thread fallback, then error)
-        #[arg(long, default_value = "256")]
-        xz_memlimit: u64,
+        /// XZ decompression memory limit in MB (exceeds = fewer threads, then error)
+        /// [default: half of the available memory, at least 256]
+        #[arg(long)]
+        xz_memlimit: Option<u64>,
         /// SSH password file (uses sshpass -f)
         #[arg(long, env = "FLS_SSH_PASS_FILE")]
         ssh_password_file: Option<String>,
@@ -150,6 +154,7 @@ async fn main() {
             buffer_size,
             write_buffer_size,
             max_retries,
+            connections,
             retry_delay,
             debug,
             o_direct,
@@ -166,6 +171,8 @@ async fn main() {
             strict_ssh_host_key_checking,
             wh_bin,
         } => {
+            let xz_memlimit = xz_memlimit.unwrap_or_else(fls::default_xz_memlimit_mb);
+
             // Detect source scheme to determine handler
             let is_oci = source.starts_with("oci://");
 
@@ -255,6 +262,7 @@ async fn main() {
                         println!("  CA Certificate: {}", cert_path.display());
                     }
                     println!("  Ignore certificates: {}", insecure_tls);
+                    println!("  Connections: {}", connections);
                     println!("  Max retries: {}", max_retries);
                     println!("  Retry delay: {} seconds", retry_delay);
                 }
@@ -311,6 +319,7 @@ async fn main() {
                         strict_ssh_host_key_checking,
                         wh_bin,
                     },
+                    connections,
                     max_retries,
                     retry_delay_secs: retry_delay,
                     headers: parsed_headers,

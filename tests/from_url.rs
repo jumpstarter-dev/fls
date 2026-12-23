@@ -1365,3 +1365,305 @@ async fn local_source_cli_fails_cleanly_without_retries() {
         }
     }
 }
+
+async fn run_fls_from(
+    dir: &std::path::Path,
+    source: &str,
+    device: &std::path::Path,
+) -> std::process::Output {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_fls"));
+    cmd.current_dir(dir)
+        .arg("from")
+        .arg(source)
+        .arg(device)
+        .args(["--progress-interval", "0", "--newline-progress"])
+        .kill_on_drop(true);
+    tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn local_source_cli_skips_long_zero_runs_in_sparse_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sparse, expected) = common::zero_heavy_sparse_image();
+    std::fs::write(dir.path().join("disk.simg"), &sparse).unwrap();
+    let device = dir.path().join("device");
+
+    let output = run_fls_from(dir.path(), "disk.simg", &device).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("Result: FLASH_COMPLETED"), "{stdout}");
+    common::assert_sparse_flash(&device, &expected, "local simg");
+}
+
+/// Regression: flash_from kept an error-channel sender alive, so every run
+/// waited out the error printer's 2 s shutdown timeout after finishing.
+#[tokio::test]
+async fn local_source_cli_exits_once_the_flash_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("image.img"), vec![0x5a; 64 * 1024]).unwrap();
+
+    let output = run_fls_from(dir.path(), "image.img", &dir.path().join("device")).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+
+    // Compare the reported times rather than timing the process: the write ends
+    // in an fsync, which takes seconds on a busy disk.
+    let seconds = |line: &str, before: &str| -> f64 {
+        let line = stdout.lines().find(|l| l.starts_with(line)).unwrap();
+        let (_, time) = line.split_once(before).unwrap();
+        let (time, _) = time.split_once('s').unwrap();
+        time.parse().unwrap()
+    };
+    let written = seconds("Write complete", " in ");
+    let total = seconds("Total flash runtime", ": ");
+    assert!(total - written < 1.5, "{stdout}");
+}
+
+type FileResponse =
+    hyper::Response<http_body_util::combinators::BoxBody<hyper::body::Bytes, std::io::Error>>;
+
+/// A body with no size hint: hyper refuses to send one that is known to be
+/// shorter than its Content-Length, which is how these tests drop connections.
+fn unsized_body(
+    data: &[u8],
+) -> http_body_util::combinators::BoxBody<hyper::body::Bytes, std::io::Error> {
+    use http_body_util::BodyExt;
+    let frame = hyper::body::Frame::data(hyper::body::Bytes::copy_from_slice(data));
+    http_body_util::StreamBody::new(futures_util::stream::iter([Ok(frame)])).boxed()
+}
+
+/// Serve `respond(request number, requested byte range)` for every request.
+async fn spawn_file_server<F>(respond: F) -> std::net::SocketAddr
+where
+    F: Fn(usize, std::ops::Range<usize>) -> FileResponse + Send + Sync + 'static,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = Arc::new((respond, AtomicUsize::new(0)));
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let state = state.clone();
+            let service =
+                hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let state = state.clone();
+                    async move {
+                        let range = req.headers()["range"].to_str().unwrap();
+                        let (first, last) = range
+                            .strip_prefix("bytes=")
+                            .and_then(|r| r.split_once('-'))
+                            .unwrap();
+                        let range = first.parse().unwrap()..last.parse::<usize>().unwrap() + 1;
+                        let number = state.1.fetch_add(1, Ordering::SeqCst);
+                        // Long enough for parallel requests to overlap.
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        Ok::<_, std::convert::Infallible>(state.0(number, range))
+                    }
+                });
+            tokio::spawn(
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service),
+            );
+        }
+    });
+    address
+}
+
+/// A 206 for `range` of `file` whose body stops after `send` bytes.
+fn partial_content(file: &[u8], range: std::ops::Range<usize>, send: usize) -> FileResponse {
+    let range = range.start..range.end.min(file.len());
+    let body = &file[range.clone()];
+    hyper::Response::builder()
+        .status(206)
+        .header("Content-Length", body.len())
+        .header(
+            "Content-Range",
+            format!("bytes {}-{}/{}", range.start, range.end - 1, file.len()),
+        )
+        .body(unsized_body(&body[..send.min(body.len())]))
+        .unwrap()
+}
+
+/// Bytes that never repeat at a segment offset, so misplaced data is caught.
+fn position_dependent_data(len: usize) -> Vec<u8> {
+    (0..len as u64)
+        .map(|i| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8)
+        .collect()
+}
+
+async fn flash_from_address(address: std::net::SocketAddr) -> (Result<(), String>, Vec<u8>) {
+    let device = NamedTempFile::new().unwrap();
+    let mut options = test_options(device.path().to_string_lossy().to_string());
+    options.retry_delay_secs = 0;
+    let result = flash_from(&format!("http://{address}/disk.img"), options)
+        .await
+        .map_err(|e| e.to_string());
+    (result, std::fs::read(device.path()).unwrap())
+}
+
+#[tokio::test]
+async fn parallel_ranges_are_written_in_order_and_resume_after_a_drop() {
+    use std::sync::{Arc, Mutex};
+
+    let file = Arc::new(position_dependent_data(40 * 1024 * 1024 + 123));
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let address = spawn_file_server({
+        let (file, starts) = (file.clone(), starts.clone());
+        move |number, range| {
+            starts.lock().unwrap().push(range.start);
+            // Request 2 is a later segment, dropped after 1 MiB.
+            let send = if number == 2 { 1024 * 1024 } else { usize::MAX };
+            partial_content(&file, range, send)
+        }
+    })
+    .await;
+
+    let (result, written) = flash_from_address(address).await;
+    assert_eq!(result, Ok(()));
+    assert!(written == *file, "written data differs from the source");
+    let starts = starts.lock().unwrap();
+    assert!(
+        starts
+            .iter()
+            .any(|start| start % (8 * 1024 * 1024) == 1024 * 1024),
+        "resumed inside the dropped segment: {starts:?}"
+    );
+}
+
+/// Regression: the full body such a server sends on resume was appended to the
+/// data already written, corrupting raw images without an error.
+#[tokio::test]
+async fn resume_without_range_support_does_not_duplicate_data() {
+    let file = position_dependent_data(10 * 1024 * 1024);
+    let expected = file.clone();
+    let address = spawn_file_server(move |number, _range| {
+        let send = if number == 0 {
+            3 * 1024 * 1024
+        } else {
+            file.len()
+        };
+        hyper::Response::builder()
+            .header("Content-Length", file.len())
+            .body(unsized_body(&file[..send]))
+            .unwrap()
+    })
+    .await;
+
+    let (result, written) = flash_from_address(address).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(written.len(), expected.len());
+    assert!(written == expected, "written data differs from the source");
+}
+
+/// Re-reading data that was already received is not progress, so a server that
+/// always drops at the same point exhausts the retries instead of looping.
+#[tokio::test]
+async fn a_server_that_always_drops_at_the_same_point_exhausts_retries() {
+    let file = position_dependent_data(4 * 1024 * 1024);
+    let address = spawn_file_server(move |_number, _range| {
+        hyper::Response::builder()
+            .header("Content-Length", file.len())
+            .body(unsized_body(&file[..1024 * 1024]))
+            .unwrap()
+    })
+    .await;
+
+    let flash = flash_from_address(address);
+    let (result, _) = tokio::time::timeout(std::time::Duration::from_secs(30), flash)
+        .await
+        .expect("retries are bounded");
+    assert!(result.is_err());
+}
+
+/// Segments of a file that was replaced must not be combined, whichever
+/// validator gives it away.
+#[tokio::test]
+async fn a_file_replaced_between_segments_is_an_error() {
+    for (header, old, new) in [
+        (
+            "last-modified",
+            "Mon, 01 Jan 2024 00:00:00 GMT",
+            "Tue, 02 Jan 2024 00:00:00 GMT",
+        ),
+        ("etag", "\"old\"", "\"new\""),
+    ] {
+        let file = position_dependent_data(20 * 1024 * 1024);
+        let address = spawn_file_server(move |number, range| {
+            let mut response = partial_content(&file, range, usize::MAX);
+            let value = if number == 0 { old } else { new };
+            response
+                .headers_mut()
+                .insert(header, value.parse().unwrap());
+            response
+        })
+        .await;
+
+        let (result, _) = flash_from_address(address).await;
+        let error = result.unwrap_err();
+        assert!(error.contains("changed on the server"), "{header}: {error}");
+    }
+}
+
+/// The same holds when the file is replaced between a drop and the resume,
+/// with and without range support.
+#[tokio::test]
+async fn a_file_replaced_before_a_resume_is_an_error() {
+    for ranges in [true, false] {
+        let file = position_dependent_data(6 * 1024 * 1024);
+        let address = spawn_file_server(move |number, range| {
+            let send = if number == 0 { 1024 * 1024 } else { usize::MAX };
+            let mut response = if ranges {
+                partial_content(&file, range, send)
+            } else {
+                hyper::Response::builder()
+                    .header("Content-Length", file.len())
+                    .body(unsized_body(&file[..send.min(file.len())]))
+                    .unwrap()
+            };
+            let etag = if number == 0 { "\"old\"" } else { "\"new\"" };
+            response.headers_mut().insert("etag", etag.parse().unwrap());
+            response
+        })
+        .await;
+
+        let (result, _) = flash_from_address(address).await;
+        let error = result.unwrap_err();
+        assert!(error.contains("changed on the server"), "{ranges}: {error}");
+    }
+}
+
+/// Without a Content-Length the size cannot be compared, but a body that ends
+/// before the resume point is still not a completed download.
+#[tokio::test]
+async fn a_whole_file_response_shorter_than_the_resume_point_is_an_error() {
+    let file = position_dependent_data(3 * 1024 * 1024);
+    let address = spawn_file_server(move |number, _range| {
+        let mut response = hyper::Response::new(if number == 0 {
+            use http_body_util::BodyExt;
+            // Data, then a broken connection rather than an end of body.
+            let frames = vec![
+                Ok(hyper::body::Frame::data(
+                    hyper::body::Bytes::copy_from_slice(&file),
+                )),
+                Err(std::io::Error::other("dropped")),
+            ];
+            http_body_util::StreamBody::new(futures_util::stream::iter(frames)).boxed()
+        } else {
+            unsized_body(&file[..1024 * 1024])
+        });
+        response.headers_mut().remove("content-length");
+        response
+    })
+    .await;
+
+    let (result, _) = flash_from_address(address).await;
+    let error = result.unwrap_err();
+    assert!(error.contains("before the resume point"), "{error}");
+}
